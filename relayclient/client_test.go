@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -332,6 +333,33 @@ func TestRetry(t *testing.T) {
 			}
 			if took < tc.minWait {
 				t.Fatalf("retried after %v, before retry_after", took)
+			}
+		})
+	}
+}
+
+// A retry_after longer than MaxRetrySleepSeconds, however large, is
+// returned at once with the error: one request, no wait, its RetryAfter
+// for the caller.
+func TestRetryAfterPastTheSleepReturnedAtOnce(t *testing.T) {
+	for _, ra := range []string{"31", "3600", "2000000", "9223372036854775807"} {
+		t.Run(ra, func(t *testing.T) {
+			t.Parallel()
+			for _, status := range []int{429, 503} {
+				f := &fakeRelay{replies: []reply{{status, `{"code":"rate_limited","message":"x","retry_after":` + ra + `}`}, {200, okDeposit}}}
+				c := f.start(t)
+				start := time.Now()
+				_, err := c.Deposit(context.Background(), "mbx", "tok", []byte("x"))
+				var e *client.Error
+				if !errors.As(err, &e) || e.Status != status || fmt.Sprint(e.RetryAfter) != ra {
+					t.Fatalf("%d: err %v, want the relay's error with its retry_after", status, err)
+				}
+				if n := f.calls.Load(); n != 1 {
+					t.Fatalf("%d: %d requests, want 1", status, n)
+				}
+				if took := time.Since(start); took > 5*time.Second {
+					t.Fatalf("%d: returned after %v", status, took)
+				}
 			}
 		})
 	}

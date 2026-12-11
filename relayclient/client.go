@@ -111,18 +111,23 @@ type request struct {
 	unsigned    bool // claim GETs are unauthenticated
 }
 
+// MaxRetrySleepSeconds is the longest retry_after (seconds) do waits out
+// itself before its next attempt. A longer one is the caller's to wait:
+// do returns that error at once, with its RetryAfter, so a call holds
+// what its caller has reserved for it (a transfer slot, a lock) through
+// no wait longer than this.
+const MaxRetrySleepSeconds = 30
+
 // do sends a signed request, retrying 429/5xx/transport errors with
-// exponential backoff + jitter and honouring retry_after (spec §7.2).
+// exponential backoff + jitter and honouring a retry_after of up to
+// MaxRetrySleepSeconds (spec §7.2); a longer retry_after is returned at
+// once, for the caller to schedule.
 func (c *Client) do(ctx context.Context, r request) (*http.Response, error) {
 	attempts := max(c.MaxAttempts, 1)
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
-			wait := backoff(i)
-			var e *Error
-			if errors.As(lastErr, &e) && e.RetryAfter > 0 {
-				wait = time.Duration(e.RetryAfter)*time.Second + jitter(250*time.Millisecond)
-			}
+			wait, _ := retryWait(lastErr, i)
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
@@ -140,11 +145,31 @@ func (c *Client) do(ctx context.Context, r request) (*http.Response, error) {
 			// it stays exceeded until a token is renewed or storage freed.
 			return nil, err
 		}
+		if _, ok := retryWait(err, i+1); !ok {
+			return nil, err // a retry_after longer than MaxRetrySleepSeconds: the caller's
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 	}
 	return nil, lastErr
+}
+
+// retryWait is the wait before attempt (1 for the second) after err: the
+// relay's retry_after when it gives one of 1 to MaxRetrySleepSeconds
+// seconds, else the backoff. ok is false for a retry_after past
+// MaxRetrySleepSeconds, which do does not wait out. The seconds are compared before they are
+// multiplied, so no retry_after can overflow time.Duration.
+func retryWait(err error, attempt int) (wait time.Duration, ok bool) {
+	var e *Error
+	switch {
+	case !errors.As(err, &e) || e.RetryAfter <= 0:
+		return backoff(attempt), true
+	case e.RetryAfter > MaxRetrySleepSeconds:
+		return 0, false
+	default:
+		return time.Duration(e.RetryAfter)*time.Second + jitter(250*time.Millisecond), true
+	}
 }
 
 func backoff(attempt int) time.Duration {

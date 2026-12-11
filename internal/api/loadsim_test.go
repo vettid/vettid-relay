@@ -17,6 +17,7 @@ import (
 
 	"github.com/vettid/vettid-relay/internal/config"
 	auth "github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-relay/relayclient"
 )
 
 // Load and attack simulation for the rate limits (spec §7.2).
@@ -31,8 +32,11 @@ import (
 //   - per message received: one ack (DELETE) and the next collect; per
 //     message sent: one deposit under the sender's key;
 //   - on 429: wait retry_after plus up to 250 ms and try again, three
-//     attempts in all (relayclient), then one second and from the top
-//     (Manager.Run) for collects, the outbox backoff for deposits.
+//     attempts in all (relayclient, for a retry_after of at most
+//     MaxRetrySleepSeconds; the sim stops on a longer one, which the
+//     client returns at once and it does not model), then one second and
+//     from the top (Manager.Run) for collects, the outbox backoff for
+//     deposits.
 //
 // The relay is the real handler chain on the in-memory limiters and replay
 // cache and a SQLite store in a temporary directory. Requests are real
@@ -174,8 +178,13 @@ func (s *sim) do(addr string, r req) (int, int, []byte) {
 	return rec.Code, ra, rec.Body.Bytes()
 }
 
-// retryWait is the client's wait before attempt try+1 after a 429.
+// retryWait is the client's wait before attempt try+1 after a 429. A
+// retry_after past relayclient.MaxRetrySleepSeconds is returned to the
+// caller at once instead, which the sim does not model: it stops.
 func (s *sim) retryWait(try, retryAfter int, afterThree time.Duration) time.Duration {
+	if retryAfter > relayclient.MaxRetrySleepSeconds {
+		panic(fmt.Sprintf("loadsim: retry_after %d s is past the modelled client wait", retryAfter))
+	}
 	if try%3 == 0 {
 		return afterThree
 	}
