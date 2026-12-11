@@ -363,7 +363,8 @@ func lastLine(t *testing.T, logs, containing string) string {
 // key, starts collecting, and deposits to a device. 100 vaults of one host
 // can do that in the same instant; the 101st is refused with a 429 and
 // retry_after, and gets through when it comes back as told (relayclient
-// waits retry_after and tries again, three times in all).
+// waits a retry_after of up to MaxRetrySleepSeconds and tries again,
+// three times in all).
 func TestUnlockStormAtTheFloodGuard(t *testing.T) {
 	skipOnOtherStores(t)
 	f := newFixture(t, newLimits)
