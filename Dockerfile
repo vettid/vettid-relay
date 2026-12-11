@@ -4,7 +4,7 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 -t vettid-relay .
 # Binary path is stable: /relay. Container health check: /relay -healthcheck
 
-FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.26.12-alpine3.24@sha256:f473c015711368d851c672cbbffac9492ca04923772cac4ca142e41a1c18f183 AS build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=""
