@@ -56,9 +56,11 @@ func (c *Client) PublicKeyB64() string { return auth.EncodeKey(c.PublicKey()) }
 // MailboxID returns this principal's mailbox id.
 func (c *Client) MailboxID() string { return auth.MailboxID(c.PublicKey()) }
 
-// Error is a relay error response (spec §7.1).
+// Error is a relay error response (spec §7.1). Status is the HTTP
+// response's: never read from the body (a body's "status" member does not
+// replace it), so every 429 or 5xx check trusts the status line.
 type Error struct {
-	Status     int
+	Status     int    `json:"-"`
 	Code       string `json:"code"`
 	Message    string `json:"message"`
 	RetryAfter int    `json:"retry_after"`

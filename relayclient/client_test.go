@@ -417,3 +417,29 @@ func TestRotateTombstoneReport(t *testing.T) {
 		}
 	}
 }
+
+// The status is the HTTP response's, whatever the error body says: a 403 whose body claims 429 is not retried and
+// reads 403; a 429 whose body claims 403 is retried MaxAttempts times and reads 429.
+func TestErrorStatusIsTheHTTPStatus(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := &fakeRelay{replies: []reply{{403, `{"code":"token_revoked","message":"x","status":429,"retry_after":1}`}}}
+	c := f.start(t)
+	_, err := c.Deposit(ctx, "mbx", "tok", []byte("x"))
+	var e *client.Error
+	if !errors.As(err, &e) || e.Status != 403 {
+		t.Fatalf("error %v, want status 403 from the status line", err)
+	}
+	if n := f.calls.Load(); n != 1 {
+		t.Fatalf("%d requests: a 403 whose body says 429 was retried", n)
+	}
+	f = &fakeRelay{replies: []reply{{429, `{"code":"rate_limited","message":"x","status":403,"retry_after":1}`}}}
+	c = f.start(t)
+	_, err = c.Deposit(ctx, "mbx", "tok", []byte("x"))
+	if !errors.As(err, &e) || e.Status != 429 {
+		t.Fatalf("error %v, want status 429 from the status line", err)
+	}
+	if n := f.calls.Load(); n != int32(c.MaxAttempts) {
+		t.Fatalf("%d requests: a 429 whose body says 403 was not retried (%d attempts)", n, c.MaxAttempts)
+	}
+}
