@@ -419,8 +419,9 @@ func TestRotateTombstoneReport(t *testing.T) {
 }
 
 // The status is the HTTP response's, whatever the error body says: a 403 whose body claims 429 is not retried and
-// reads 403; a 429 whose body claims 403 is retried and reads 429 until it succeeds.
+// reads 403; a 429 whose body claims 403 is retried MaxAttempts times and reads 429.
 func TestErrorStatusIsTheHTTPStatus(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := &fakeRelay{replies: []reply{{403, `{"code":"token_revoked","message":"x","status":429,"retry_after":1}`}}}
 	c := f.start(t)
