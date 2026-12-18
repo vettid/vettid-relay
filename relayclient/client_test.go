@@ -565,3 +565,20 @@ func TestRegisterStatusZero(t *testing.T) {
 		t.Fatalf("a 000 came back as a registration: %+v", reg)
 	}
 }
+
+// A 200 or 201 whose body does not decode returns the decode error and no
+// registration, not the part that decoded.
+func TestRegisterBodyUnreadable(t *testing.T) {
+	for _, st := range []int{200, 201} {
+		f := &fakeRelay{replies: []reply{{st, `{"mailbox_id":"mbx","limits":"none"}`}}}
+		c := f.start(t)
+		reg, err := c.Register(context.Background())
+		var e *client.Error
+		if err == nil || errors.As(err, &e) {
+			t.Fatalf("%d: error %v, want the decode error", st, err)
+		}
+		if reg.MailboxID != "" || reg.Created {
+			t.Fatalf("%d: an unreadable answer came back as a registration: %+v", st, reg)
+		}
+	}
+}
