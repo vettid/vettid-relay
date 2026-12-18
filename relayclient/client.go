@@ -61,7 +61,7 @@ func (c *Client) MailboxID() string { return auth.MailboxID(c.PublicKey()) }
 // replace it), so every 429 or 5xx check trusts the status line. The
 // client also returns one, coded http_<status>, for an answer that is no
 // relay error: a Register answered with a status other than 200 or 201,
-// which may be under 400, and a stream whose dial failed after an HTTP
+// which may be under 400 (0 for a status line of 000), and a stream whose dial failed after an HTTP
 // answer.
 type Error struct {
 	Status     int    `json:"-"`
@@ -340,15 +340,23 @@ func readTombstone(flagJSON, field json.RawMessage) (notBefore time.Time, report
 // Register registers (idempotently) this principal's mailbox.
 func (c *Client) Register(ctx context.Context) (Registration, error) {
 	body, _ := json.Marshal(map[string]string{"pubkey": c.PublicKeyB64()})
-	var reg Registration
-	status, err := c.doJSON(ctx, request{method: "POST", path: "/v1/register", body: body}, &reg)
-	if status != 0 && status != http.StatusOK && status != http.StatusCreated {
-		// The relay answers 201 for a new mailbox and 200 for one it has
-		// (spec §6.1); any other success status is not a registration.
-		return Registration{}, &Error{Status: status, Code: "http_" + strconv.Itoa(status), Message: "register: unexpected status"}
+	resp, err := c.do(ctx, request{method: "POST", path: "/v1/register", body: body})
+	if err != nil {
+		return Registration{}, err
 	}
-	reg.Created = status == http.StatusCreated
-	return reg, err
+	defer resp.Body.Close()
+	if st := resp.StatusCode; st != http.StatusOK && st != http.StatusCreated {
+		// The relay answers 201 for a new mailbox and 200 for one it has
+		// (spec §6.1); any other status received is not a registration,
+		// whatever its body (a status line of 000 is read as status 0).
+		return Registration{}, &Error{Status: st, Code: "http_" + strconv.Itoa(st), Message: "register: unexpected status"}
+	}
+	var reg Registration
+	if err := json.NewDecoder(resp.Body).Decode(&reg); err != nil {
+		return Registration{}, err
+	}
+	reg.Created = resp.StatusCode == http.StatusCreated
+	return reg, nil
 }
 
 // TokenOptions shape a minted deposit token.

@@ -1,6 +1,7 @@
 package relayclient_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -526,5 +528,40 @@ func TestRegisterNoAnswer(t *testing.T) {
 	}
 	if reg.MailboxID != "" || reg.Created {
 		t.Fatalf("no answer came back as a registration: %+v", reg)
+	}
+}
+
+// A status line of 000, which Go reads as status 0, is no registration,
+// however good its body.
+func TestRegisterStatusZero(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	body := `{"mailbox_id":"mbx"}`
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = http.ReadRequest(bufio.NewReader(conn))
+				fmt.Fprintf(conn, "HTTP/1.1 000 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+			}()
+		}
+	}()
+	c := newClient("http://"+ln.Addr().String(), "vault")
+	c.MaxAttempts = 1
+	reg, err := c.Register(context.Background())
+	var e *client.Error
+	if !errors.As(err, &e) || e.Status != 0 || !client.IsCode(err, "http_0") {
+		t.Fatalf("register: %+v %v, want an http_0 error", reg, err)
+	}
+	if reg.MailboxID != "" || reg.Created {
+		t.Fatalf("a 000 came back as a registration: %+v", reg)
 	}
 }
