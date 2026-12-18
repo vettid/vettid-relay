@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -310,6 +311,11 @@ func TestRetry(t *testing.T) {
 		{"503 then success", []reply{{503, `{"code":"unavailable","message":"x"}`}, {200, okDeposit}}, 2, "", 0},
 		{"5xx up to MaxAttempts", []reply{{500, `{"code":"internal","message":"x"}`}}, 3, "internal", 0},
 		{"non-JSON 502", []reply{{502, "bad gateway"}}, 3, "http_502", 0},
+		{"599 retried", []reply{{599, `{"code":"internal","message":"x"}`}}, 3, "internal", 0},
+		{"600 not retried", []reply{{600, `{"code":"internal","message":"x"}`}}, 1, "internal", 0},
+		{"non-JSON 600 not retried", []reply{{600, "odd"}}, 1, "http_600", 0},
+		{"999 not retried", []reply{{999, "odd"}}, 1, "http_999", 0},
+		{"499 not retried", []reply{{499, `{"code":"closed","message":"x"}`}}, 1, "closed", 0},
 		{"4xx not retried", []reply{{403, `{"code":"token_revoked","message":"x"}`}}, 1, "token_revoked", 0},
 		{"409 not retried", []reply{{409, `{"code":"token_used","message":"x"}`}}, 1, "token_used", 0},
 		{"quota 429 not retried", []reply{{429, `{"code":"quota_exceeded","message":"x","quota":"token","retry_after":1}`}}, 1, "quota_exceeded", 0},
@@ -441,5 +447,45 @@ func TestErrorStatusIsTheHTTPStatus(t *testing.T) {
 	}
 	if n := f.calls.Load(); n != int32(c.MaxAttempts) {
 		t.Fatalf("%d requests: a 429 whose body says 403 was not retried (%d attempts)", n, c.MaxAttempts)
+	}
+}
+
+// Register takes a 201 (a new mailbox) or a 200 (one the relay has) as a
+// registration; any other success status is an error carrying the status.
+func TestRegisterStatus(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		status  int
+		ok      bool
+		created bool
+	}{
+		{200, true, false},
+		{201, true, true},
+		{202, false, false},
+		{204, false, false},
+		{299, false, false},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			t.Parallel()
+			f := &fakeRelay{replies: []reply{{tc.status, `{"mailbox_id":"mbx"}`}}}
+			c := f.start(t)
+			reg, err := c.Register(ctx)
+			if n := f.calls.Load(); n != 1 {
+				t.Fatalf("%d requests, want 1", n)
+			}
+			if tc.ok {
+				if err != nil || reg.Created != tc.created || reg.MailboxID != "mbx" {
+					t.Fatalf("register: %+v %v", reg, err)
+				}
+				return
+			}
+			var e *client.Error
+			if !errors.As(err, &e) || e.Status != tc.status || !client.IsCode(err, "http_"+strconv.Itoa(tc.status)) {
+				t.Fatalf("error %v, want one with status %d", err, tc.status)
+			}
+			if reg.MailboxID != "" || reg.Created {
+				t.Fatalf("a refused registration came back filled: %+v", reg)
+			}
+		})
 	}
 }

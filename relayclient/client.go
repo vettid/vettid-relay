@@ -120,7 +120,7 @@ type request struct {
 // no wait longer than this.
 const MaxRetrySleepSeconds = 30
 
-// do sends a signed request, retrying 429/5xx/transport errors with
+// do sends a signed request, retrying 429, 500–599 and transport errors with
 // exponential backoff + jitter and honouring a retry_after of up to
 // MaxRetrySleepSeconds (spec §7.2); a longer retry_after is returned at
 // once, for the caller to schedule.
@@ -142,9 +142,7 @@ func (c *Client) do(ctx context.Context, r request) (*http.Response, error) {
 		}
 		lastErr = err
 		var e *Error
-		if errors.As(err, &e) && ((e.Status != http.StatusTooManyRequests && e.Status < 500) || e.Code == "quota_exceeded") {
-			// Client errors are not retried, nor is a quota (429 too):
-			// it stays exceeded until a token is renewed or storage freed.
+		if errors.As(err, &e) && !retried(e) {
 			return nil, err
 		}
 		if _, ok := retryWait(err, i+1); !ok {
@@ -155,6 +153,18 @@ func (c *Client) do(ctx context.Context, r request) (*http.Response, error) {
 		}
 	}
 	return nil, lastErr
+}
+
+// retried says whether do retries a relay error: a 429 or an HTTP 5xx
+// (500–599). Other statuses are not retried: a client error, and a status
+// of 600 or above, which is no HTTP status class a relay sends. Nor is a
+// quota (429 too): it stays exceeded until a token is renewed or storage
+// freed.
+func retried(e *Error) bool {
+	if e.Code == "quota_exceeded" {
+		return false
+	}
+	return e.Status == http.StatusTooManyRequests || (e.Status >= 500 && e.Status <= 599)
 }
 
 // retryWait is the wait before attempt (1 for the second) after err: the
@@ -328,6 +338,11 @@ func (c *Client) Register(ctx context.Context) (Registration, error) {
 	body, _ := json.Marshal(map[string]string{"pubkey": c.PublicKeyB64()})
 	var reg Registration
 	status, err := c.doJSON(ctx, request{method: "POST", path: "/v1/register", body: body}, &reg)
+	if status != 0 && status != http.StatusOK && status != http.StatusCreated {
+		// The relay answers 201 for a new mailbox and 200 for one it has
+		// (spec §6.1); any other success status is not a registration.
+		return Registration{}, &Error{Status: status, Code: "http_" + strconv.Itoa(status), Message: "register: unexpected status"}
+	}
 	reg.Created = status == http.StatusCreated
 	return reg, err
 }
