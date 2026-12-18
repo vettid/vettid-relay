@@ -58,7 +58,11 @@ func (c *Client) MailboxID() string { return auth.MailboxID(c.PublicKey()) }
 
 // Error is a relay error response (spec §7.1). Status is the HTTP
 // response's: never read from the body (a body's "status" member does not
-// replace it), so every 429 or 5xx check trusts the status line.
+// replace it), so every 429 or 5xx check trusts the status line. The
+// client also returns one, coded http_<status>, for an answer that is no
+// relay error: a Register answered with a status other than 200 or 201,
+// which may be under 400, and a stream whose dial failed after an HTTP
+// answer.
 type Error struct {
 	Status     int    `json:"-"`
 	Code       string `json:"code"`

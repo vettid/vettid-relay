@@ -460,21 +460,28 @@ func TestRegisterStatus(t *testing.T) {
 		ok      bool
 		created bool
 		code    string // the error's code; "" for http_<status>
+		body    string // the answer's body; "" for a registration or the code's error
 	}{
-		{200, true, false, ""},
-		{201, true, true, ""},
-		{202, false, false, ""},
-		{204, false, false, ""},
-		{299, false, false, ""},
-		{403, false, false, "pubkey_denied"},
+		{200, true, false, "", ""},
+		{201, true, true, "", ""},
+		{202, false, false, "", ""},
+		{204, false, false, "", ""},
+		{299, false, false, "", ""},
+		{403, false, false, "pubkey_denied", ""},
+		{202, false, false, "", "not json"},
+		{300, false, false, "", ""},
+		{304, false, false, "", ""},
 	} {
-		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+		t.Run(strconv.Itoa(tc.status)+tc.body, func(t *testing.T) {
 			t.Parallel()
 			body := `{"mailbox_id":"mbx"}`
 			if tc.code != "" {
 				body = `{"code":"` + tc.code + `","message":"x"}`
 			} else {
 				tc.code = "http_" + strconv.Itoa(tc.status)
+			}
+			if tc.body != "" {
+				body = tc.body
 			}
 			f := &fakeRelay{replies: []reply{{tc.status, body}}}
 			c := f.start(t)
@@ -496,5 +503,28 @@ func TestRegisterStatus(t *testing.T) {
 				t.Fatalf("a refused registration came back filled: %+v", reg)
 			}
 		})
+	}
+}
+
+// A Register with no answer (the connection closed) returns the transport
+// error, no relay error, and no registration.
+func TestRegisterNoAnswer(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			conn.Close()
+		}
+	}))
+	t.Cleanup(ts.Close)
+	c := newClient(ts.URL, "vault")
+	c.MaxAttempts = 1
+	reg, err := c.Register(context.Background())
+	var e *client.Error
+	if err == nil || errors.As(err, &e) {
+		t.Fatalf("error %v, want a transport error", err)
+	}
+	if reg.MailboxID != "" || reg.Created {
+		t.Fatalf("no answer came back as a registration: %+v", reg)
 	}
 }
