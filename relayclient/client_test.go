@@ -451,23 +451,32 @@ func TestErrorStatusIsTheHTTPStatus(t *testing.T) {
 }
 
 // Register takes a 201 (a new mailbox) or a 200 (one the relay has) as a
-// registration; any other success status is an error carrying the status.
+// registration; any other success status is an error carrying the status,
+// and a relay error stays the relay's.
 func TestRegisterStatus(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		status  int
 		ok      bool
 		created bool
+		code    string // the error's code; "" for http_<status>
 	}{
-		{200, true, false},
-		{201, true, true},
-		{202, false, false},
-		{204, false, false},
-		{299, false, false},
+		{200, true, false, ""},
+		{201, true, true, ""},
+		{202, false, false, ""},
+		{204, false, false, ""},
+		{299, false, false, ""},
+		{403, false, false, "pubkey_denied"},
 	} {
 		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
 			t.Parallel()
-			f := &fakeRelay{replies: []reply{{tc.status, `{"mailbox_id":"mbx"}`}}}
+			body := `{"mailbox_id":"mbx"}`
+			if tc.code != "" {
+				body = `{"code":"` + tc.code + `","message":"x"}`
+			} else {
+				tc.code = "http_" + strconv.Itoa(tc.status)
+			}
+			f := &fakeRelay{replies: []reply{{tc.status, body}}}
 			c := f.start(t)
 			reg, err := c.Register(ctx)
 			if n := f.calls.Load(); n != 1 {
@@ -480,7 +489,7 @@ func TestRegisterStatus(t *testing.T) {
 				return
 			}
 			var e *client.Error
-			if !errors.As(err, &e) || e.Status != tc.status || !client.IsCode(err, "http_"+strconv.Itoa(tc.status)) {
+			if !errors.As(err, &e) || e.Status != tc.status || !client.IsCode(err, tc.code) {
 				t.Fatalf("error %v, want one with status %d", err, tc.status)
 			}
 			if reg.MailboxID != "" || reg.Created {
