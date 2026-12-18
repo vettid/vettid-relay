@@ -1,6 +1,7 @@
 package relayclient_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -8,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -310,6 +313,11 @@ func TestRetry(t *testing.T) {
 		{"503 then success", []reply{{503, `{"code":"unavailable","message":"x"}`}, {200, okDeposit}}, 2, "", 0},
 		{"5xx up to MaxAttempts", []reply{{500, `{"code":"internal","message":"x"}`}}, 3, "internal", 0},
 		{"non-JSON 502", []reply{{502, "bad gateway"}}, 3, "http_502", 0},
+		{"599 retried", []reply{{599, `{"code":"internal","message":"x"}`}}, 3, "internal", 0},
+		{"600 not retried", []reply{{600, `{"code":"internal","message":"x"}`}}, 1, "internal", 0},
+		{"non-JSON 600 not retried", []reply{{600, "odd"}}, 1, "http_600", 0},
+		{"999 not retried", []reply{{999, "odd"}}, 1, "http_999", 0},
+		{"499 not retried", []reply{{499, `{"code":"closed","message":"x"}`}}, 1, "closed", 0},
 		{"4xx not retried", []reply{{403, `{"code":"token_revoked","message":"x"}`}}, 1, "token_revoked", 0},
 		{"409 not retried", []reply{{409, `{"code":"token_used","message":"x"}`}}, 1, "token_used", 0},
 		{"quota 429 not retried", []reply{{429, `{"code":"quota_exceeded","message":"x","quota":"token","retry_after":1}`}}, 1, "quota_exceeded", 0},
@@ -441,5 +449,136 @@ func TestErrorStatusIsTheHTTPStatus(t *testing.T) {
 	}
 	if n := f.calls.Load(); n != int32(c.MaxAttempts) {
 		t.Fatalf("%d requests: a 429 whose body says 403 was not retried (%d attempts)", n, c.MaxAttempts)
+	}
+}
+
+// Register takes a 201 (a new mailbox) or a 200 (one the relay has) as a
+// registration; any other success status is an error carrying the status,
+// and a relay error stays the relay's.
+func TestRegisterStatus(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		status  int
+		ok      bool
+		created bool
+		code    string // the error's code; "" for http_<status>
+		body    string // the answer's body; "" for a registration or the code's error
+	}{
+		{200, true, false, "", ""},
+		{201, true, true, "", ""},
+		{202, false, false, "", ""},
+		{204, false, false, "", ""},
+		{299, false, false, "", ""},
+		{403, false, false, "pubkey_denied", ""},
+		{202, false, false, "", "not json"},
+		{300, false, false, "", ""},
+		{304, false, false, "", ""},
+	} {
+		t.Run(strconv.Itoa(tc.status)+tc.body, func(t *testing.T) {
+			t.Parallel()
+			body := `{"mailbox_id":"mbx"}`
+			if tc.code != "" {
+				body = `{"code":"` + tc.code + `","message":"x"}`
+			} else {
+				tc.code = "http_" + strconv.Itoa(tc.status)
+			}
+			if tc.body != "" {
+				body = tc.body
+			}
+			f := &fakeRelay{replies: []reply{{tc.status, body}}}
+			c := f.start(t)
+			reg, err := c.Register(ctx)
+			if n := f.calls.Load(); n != 1 {
+				t.Fatalf("%d requests, want 1", n)
+			}
+			if tc.ok {
+				if err != nil || reg.Created != tc.created || reg.MailboxID != "mbx" {
+					t.Fatalf("register: %+v %v", reg, err)
+				}
+				return
+			}
+			var e *client.Error
+			if !errors.As(err, &e) || e.Status != tc.status || !client.IsCode(err, tc.code) {
+				t.Fatalf("error %v, want one with status %d", err, tc.status)
+			}
+			if reg.MailboxID != "" || reg.Created {
+				t.Fatalf("a refused registration came back filled: %+v", reg)
+			}
+		})
+	}
+}
+
+// A Register with no answer (the connection closed) returns the transport
+// error, no relay error, and no registration.
+func TestRegisterNoAnswer(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			conn.Close()
+		}
+	}))
+	t.Cleanup(ts.Close)
+	c := newClient(ts.URL, "vault")
+	c.MaxAttempts = 1
+	reg, err := c.Register(context.Background())
+	var e *client.Error
+	if err == nil || errors.As(err, &e) {
+		t.Fatalf("error %v, want a transport error", err)
+	}
+	if reg.MailboxID != "" || reg.Created {
+		t.Fatalf("no answer came back as a registration: %+v", reg)
+	}
+}
+
+// A status line of 000, which Go reads as status 0, is no registration,
+// however good its body.
+func TestRegisterStatusZero(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	body := `{"mailbox_id":"mbx"}`
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = http.ReadRequest(bufio.NewReader(conn))
+				fmt.Fprintf(conn, "HTTP/1.1 000 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+			}()
+		}
+	}()
+	c := newClient("http://"+ln.Addr().String(), "vault")
+	c.MaxAttempts = 1
+	reg, err := c.Register(context.Background())
+	var e *client.Error
+	if !errors.As(err, &e) || e.Status != 0 || !client.IsCode(err, "http_0") {
+		t.Fatalf("register: %+v %v, want an http_0 error", reg, err)
+	}
+	if reg.MailboxID != "" || reg.Created {
+		t.Fatalf("a 000 came back as a registration: %+v", reg)
+	}
+}
+
+// A 200 or 201 whose body does not decode returns the decode error and no
+// registration, not the part that decoded.
+func TestRegisterBodyUnreadable(t *testing.T) {
+	for _, st := range []int{200, 201} {
+		f := &fakeRelay{replies: []reply{{st, `{"mailbox_id":"mbx","limits":"none"}`}}}
+		c := f.start(t)
+		reg, err := c.Register(context.Background())
+		var e *client.Error
+		if err == nil || errors.As(err, &e) {
+			t.Fatalf("%d: error %v, want the decode error", st, err)
+		}
+		if reg.MailboxID != "" || reg.Created {
+			t.Fatalf("%d: an unreadable answer came back as a registration: %+v", st, reg)
+		}
 	}
 }

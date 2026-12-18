@@ -58,7 +58,11 @@ func (c *Client) MailboxID() string { return auth.MailboxID(c.PublicKey()) }
 
 // Error is a relay error response (spec §7.1). Status is the HTTP
 // response's: never read from the body (a body's "status" member does not
-// replace it), so every 429 or 5xx check trusts the status line.
+// replace it), so every 429 or 5xx check trusts the status line. The
+// client also returns one, coded http_<status>, for an answer that is no
+// relay error: a Register answered with a status other than 200 or 201,
+// which may be under 400 (0 for a status line of 000), and a stream whose dial failed after an HTTP
+// answer.
 type Error struct {
 	Status     int    `json:"-"`
 	Code       string `json:"code"`
@@ -120,7 +124,7 @@ type request struct {
 // no wait longer than this.
 const MaxRetrySleepSeconds = 30
 
-// do sends a signed request, retrying 429/5xx/transport errors with
+// do sends a signed request, retrying 429, 500–599 and transport errors with
 // exponential backoff + jitter and honouring a retry_after of up to
 // MaxRetrySleepSeconds (spec §7.2); a longer retry_after is returned at
 // once, for the caller to schedule.
@@ -142,9 +146,7 @@ func (c *Client) do(ctx context.Context, r request) (*http.Response, error) {
 		}
 		lastErr = err
 		var e *Error
-		if errors.As(err, &e) && ((e.Status != http.StatusTooManyRequests && e.Status < 500) || e.Code == "quota_exceeded") {
-			// Client errors are not retried, nor is a quota (429 too):
-			// it stays exceeded until a token is renewed or storage freed.
+		if errors.As(err, &e) && !retried(e) {
 			return nil, err
 		}
 		if _, ok := retryWait(err, i+1); !ok {
@@ -155,6 +157,18 @@ func (c *Client) do(ctx context.Context, r request) (*http.Response, error) {
 		}
 	}
 	return nil, lastErr
+}
+
+// retried says whether do retries a relay error: a 429 or an HTTP 5xx
+// (500–599). Other statuses are not retried: a client error, and a status
+// of 600 or above, which is no HTTP status class a relay sends. Nor is a
+// quota (429 too): it stays exceeded until a token is renewed or storage
+// freed.
+func retried(e *Error) bool {
+	if e.Code == "quota_exceeded" {
+		return false
+	}
+	return e.Status == http.StatusTooManyRequests || (e.Status >= 500 && e.Status <= 599)
 }
 
 // retryWait is the wait before attempt (1 for the second) after err: the
@@ -326,10 +340,23 @@ func readTombstone(flagJSON, field json.RawMessage) (notBefore time.Time, report
 // Register registers (idempotently) this principal's mailbox.
 func (c *Client) Register(ctx context.Context) (Registration, error) {
 	body, _ := json.Marshal(map[string]string{"pubkey": c.PublicKeyB64()})
+	resp, err := c.do(ctx, request{method: "POST", path: "/v1/register", body: body})
+	if err != nil {
+		return Registration{}, err
+	}
+	defer resp.Body.Close()
+	if st := resp.StatusCode; st != http.StatusOK && st != http.StatusCreated {
+		// The relay answers 201 for a new mailbox and 200 for one it has
+		// (spec §6.1); any other status received is not a registration,
+		// whatever its body (a status line of 000 is read as status 0).
+		return Registration{}, &Error{Status: st, Code: "http_" + strconv.Itoa(st), Message: "register: unexpected status"}
+	}
 	var reg Registration
-	status, err := c.doJSON(ctx, request{method: "POST", path: "/v1/register", body: body}, &reg)
-	reg.Created = status == http.StatusCreated
-	return reg, err
+	if err := json.NewDecoder(resp.Body).Decode(&reg); err != nil {
+		return Registration{}, err
+	}
+	reg.Created = resp.StatusCode == http.StatusCreated
+	return reg, nil
 }
 
 // TokenOptions shape a minted deposit token.
