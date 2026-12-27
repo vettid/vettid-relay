@@ -651,6 +651,12 @@ func (c Config) Validate() error {
 	if c.MessageTTL < time.Second {
 		errs = append(errs, errors.New("RELAY_MESSAGE_TTL must be at least 1s"))
 	}
+	// visibility_timeout_seconds is advertised in whole seconds, and owners
+	// wait that long before they take a mailbox for drained (RELAY-PROTOCOL
+	// §6.3): a fraction would end after what they were told.
+	if c.VisibilityTimeout < time.Second || c.VisibilityTimeout%time.Second != 0 {
+		errs = append(errs, fmt.Errorf("RELAY_VISIBILITY_TIMEOUT must be whole seconds, at least 1s; got %s", c.VisibilityTimeout))
+	}
 	if c.ServesVaults {
 		// RELAY-PROTOCOL 0.11.1: refused at start rather than served wrong.
 		if c.RotationGrace != VaultRotationGrace {

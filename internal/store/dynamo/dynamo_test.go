@@ -609,6 +609,51 @@ func TestCollectSlowWalksNoMessageTwice(t *testing.T) {
 	}
 }
 
+// Nor when the first leases have ended just as the next walk begins,
+// whatever the clock says at any other point: what a collect holds it
+// never takes again.
+func TestCollectLapsedLeaseNotTakenAgain(t *testing.T) {
+	for jump := 1; jump <= 8; jump++ {
+		db := ddblocal.Client(t)
+		r := &racingDB{DB: db}
+		c := storetest.NewClock()
+		reads := 0 // of the clock, once armed; it jumps before the jump-th
+		armed := false
+		now := func() time.Time {
+			if armed {
+				if reads++; reads == jump {
+					c.Add(61 * time.Second)
+				}
+			}
+			return c.Now()
+		}
+		s, err := dynamo.New(dynamo.Config{Table: ddblocal.Table(t, db), DB: r, S3: fakes3.New(t).Client(), Bucket: "b", Now: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Register(ctx, "a", make([]byte, 32)); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for i := range 6 {
+			m, err := s.Deposit(ctx, "a", "s", []byte{byte(i)}, time.Hour, store.Limits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, m.ID)
+		}
+		r.taking(ids, 1)
+		armed = true
+		got, _, err := s.Collect(ctx, "a", 2, time.Minute)
+		if errors.Is(err, store.ErrContended) && len(got) == 0 {
+			continue
+		}
+		if err != nil || len(got) != 2 || got[0].ID == got[1].ID {
+			t.Fatalf("jump before clock read %d: %d messages %v, err %v", jump, len(got), got, err)
+		}
+	}
+}
+
 // Losing some near the end of the mailbox is a true short batch: nothing
 // else is there to be leased.
 func TestCollectShortWhenNothingElse(t *testing.T) {

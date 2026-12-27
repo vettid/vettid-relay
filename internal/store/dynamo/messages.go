@@ -257,7 +257,7 @@ func (s *Store) CollectRange(ctx context.Context, mailbox, after, upTo string, m
 	var got []store.Message
 	began := s.now()
 	for empty := 0; ; {
-		p, err := s.collectPass(ctx, mailbox, after, upTo, max-len(got), visibility, by)
+		p, err := s.collectPass(ctx, mailbox, after, upTo, max, got, visibility, by)
 		got = append(got, p.won...)
 		if err != nil {
 			s.release(ctx, mailbox, append(got, p.unsure...), by)
@@ -276,8 +276,7 @@ func (s *Store) CollectRange(ctx context.Context, mailbox, after, upTo string, m
 			empty++
 		}
 		// Half the visibility timeout bounds the walks together: past it,
-		// the first ones' leases could end before the answer is out, and
-		// the next walk would lease their messages once more.
+		// the first ones' leases could end before the answer is out.
 		if empty >= collectPasses || s.now().Sub(began) >= visibility/2 {
 			s.release(ctx, mailbox, got, by)
 			return nil, time.Time{}, store.ErrContended
@@ -368,9 +367,16 @@ func each(n int, f func(i int)) {
 	wg.Wait()
 }
 
-// collectPass is one walk and lease attempt of CollectRange, for up to max
-// messages. With an error, the pass still names what it leased.
-func (s *Store) collectPass(ctx context.Context, mailbox, after, upTo string, max int, visibility time.Duration, by types.AttributeValue) (p pass, err error) {
+// collectPass is one walk and lease attempt of CollectRange, for what got
+// lacks to max messages. It never takes one that is in got again, even if
+// its lease has ended meanwhile. With an error, the pass still names what
+// it leased.
+func (s *Store) collectPass(ctx context.Context, mailbox, after, upTo string, max int, got []store.Message, visibility time.Duration, by types.AttributeValue) (p pass, err error) {
+	max -= len(got)
+	have := make(map[string]bool, len(got))
+	for _, m := range got {
+		have[m.ID] = true
+	}
 	// Sort-key ranges to walk, in order; BETWEEN is inclusive, so the
 	// lower bound itself (the id `after`) is skipped below.
 	ranges := [][2]string{{"L#", "M$"}}
@@ -406,6 +412,9 @@ func (s *Store) collectPass(ctx context.Context, mailbox, after, upTo string, ma
 				leases[sk[2:]] = getN0(it, "lease_until")
 			case strings.HasPrefix(sk, "M#"):
 				id := sk[2:]
+				if have[id] {
+					return true
+				}
 				if getN0(it, "exp") <= nowMS {
 					expired = append(expired, sk)
 					return true
