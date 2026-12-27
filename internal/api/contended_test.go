@@ -46,12 +46,17 @@ func (c *contendedStore) Collect(ctx context.Context, mailbox string, max int, v
 // recordingHints is an EmptyHints that never reports empty and records
 // the findings it is told.
 type recordingHints struct {
-	mu      sync.Mutex
-	marked  int
-	cleared int
+	mu     sync.Mutex
+	marked int
+	bumped int
 }
 
-func (h *recordingHints) Bump(context.Context, string) error { return nil }
+func (h *recordingHints) Bump(context.Context, string) error {
+	h.mu.Lock()
+	h.bumped++
+	h.mu.Unlock()
+	return nil
+}
 func (h *recordingHints) Check(context.Context, string) (string, time.Duration, error) {
 	return "v", 0, nil
 }
@@ -60,11 +65,7 @@ func (h *recordingHints) MarkEmpty(context.Context, string, string, time.Duratio
 	h.marked++
 	h.mu.Unlock()
 }
-func (h *recordingHints) Clear(context.Context, string) {
-	h.mu.Lock()
-	h.cleared++
-	h.mu.Unlock()
-}
+func (h *recordingHints) Clear(context.Context, string) {}
 
 // A collect the store answers ErrContended is never answered empty
 // (RELAY-PROTOCOL §6.3): a wait=0 collect tries again and gets the
@@ -132,8 +133,8 @@ func TestCollectStoreErrorNotEmpty(t *testing.T) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.cleared == 0 || h.marked != 0 {
-		t.Fatalf("empty findings: %d cleared, %d marked", h.cleared, h.marked)
+	if h.bumped == 0 || h.marked != 0 {
+		t.Fatalf("empty findings: version raised %d times, %d marked", h.bumped, h.marked)
 	}
 }
 

@@ -240,8 +240,8 @@ func (s *Store) Collect(ctx context.Context, mailbox string, max int, visibility
 //   - When another collector leased a candidate first and the walk stopped
 //     at max, messages past them were never tried: it walks again for the
 //     rest (the lost ones are now leased, so each walk reaches further).
-//     After collectPasses walks in a row without a message it reports
-//     store.ErrContended.
+//     After collectPasses walks in a row without a message, or half the
+//     visibility timeout, it reports store.ErrContended.
 //   - A lease write that fails for another reason, its repeats included,
 //     fails the whole collect.
 //
@@ -255,6 +255,7 @@ func (s *Store) CollectRange(ctx context.Context, mailbox, after, upTo string, m
 	}
 	by := avB(tag[:])
 	var got []store.Message
+	began := s.now()
 	for empty := 0; ; {
 		p, err := s.collectPass(ctx, mailbox, after, upTo, max-len(got), visibility, by)
 		got = append(got, p.won...)
@@ -271,9 +272,13 @@ func (s *Store) CollectRange(ctx context.Context, mailbox, after, upTo string, m
 		}
 		if len(p.won) > 0 {
 			empty = 0
-			continue
+		} else {
+			empty++
 		}
-		if empty++; empty >= collectPasses {
+		// Half the visibility timeout bounds the walks together: past it,
+		// the first ones' leases could end before the answer is out, and
+		// the next walk would lease their messages once more.
+		if empty >= collectPasses || s.now().Sub(began) >= visibility/2 {
 			s.release(ctx, mailbox, got, by)
 			return nil, time.Time{}, store.ErrContended
 		}

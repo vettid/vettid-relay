@@ -505,6 +505,62 @@ func TestCollectProgressResetsContended(t *testing.T) {
 	wantIDs(t, got, []string{ids[6], ids[13], ids[14]})
 }
 
+// slowDB lets time pass before each query after the first.
+type slowDB struct {
+	dynamo.DB
+	pass    func()
+	queries int
+}
+
+func (d *slowDB) Query(ctx context.Context, in *dynamodb.QueryInput, opts ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	if d.queries++; d.queries > 1 {
+		d.pass()
+	}
+	return d.DB.Query(ctx, in, opts...)
+}
+
+// A collect whose walks take so long that its first leases near their end
+// gives them back and is tried again: it never holds one message twice.
+func TestCollectSlowWalksNoMessageTwice(t *testing.T) {
+	for _, step := range []time.Duration{10 * time.Second, 29 * time.Second, 31 * time.Second, 61 * time.Second} {
+		db := ddblocal.Client(t)
+		r := &racingDB{DB: db}
+		c := storetest.NewClock()
+		d := &slowDB{DB: r, pass: func() {}}
+		s, err := dynamo.New(dynamo.Config{Table: ddblocal.Table(t, db), DB: d, S3: fakes3.New(t).Client(), Bucket: "b", Now: c.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Register(ctx, "a", make([]byte, 32)); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for i := range 9 {
+			m, err := s.Deposit(ctx, "a", "s", []byte{byte(i)}, time.Hour, store.Limits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, m.ID)
+		}
+		r.taking(ids, 1, 2, 4, 5)
+		d.queries, d.pass = 0, func() { c.Add(step) }
+		got, _, err := s.Collect(ctx, "a", 3, time.Minute)
+		if err != nil && (!errors.Is(err, store.ErrContended) || len(got) != 0) {
+			t.Fatalf("step %v: %d messages, err %v", step, len(got), err)
+		}
+		if err == nil && len(got) != 3 {
+			t.Fatalf("step %v: a short batch of %d", step, len(got))
+		}
+		seen := map[string]bool{}
+		for _, m := range got {
+			if seen[m.ID] {
+				t.Fatalf("step %v: %s twice", step, m.ID)
+			}
+			seen[m.ID] = true
+		}
+	}
+}
+
 // Losing some near the end of the mailbox is a true short batch: nothing
 // else is there to be leased.
 func TestCollectShortWhenNothingElse(t *testing.T) {
