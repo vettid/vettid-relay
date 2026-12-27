@@ -51,8 +51,8 @@ type GoneBus interface {
 
 // EmptyHints lets collectors skip the store query for mailboxes known to be
 // empty (internal/coord.EmptyHints documents the invariant). The API keeps
-// its side of the contract: Bump after every committed deposit and before
-// its wake signal; register for wake-ups before Check; MarkEmpty only with
+// its side of the contract: Bump after every committed deposit (and
+// after a collect that gave its leases back) and before its wake signal; register for wake-ups before Check; MarkEmpty only with
 // the version Check returned before the store query; force a real query
 // after any WakeAll.
 type EmptyHints interface {
@@ -187,15 +187,15 @@ func (s *Server) collectOnce(ctx context.Context, mailbox string, max int, force
 	}
 	s.m.storeQueries.Inc()
 	msgs, next, err := s.st.Collect(ctx, mailbox, max, s.cfg.VisibilityTimeout)
-	if errors.Is(err, store.ErrContended) {
-		// Other collectors won every candidate tried, and more may wait:
-		// not empty. No hint is marked; the caller tries again
-		// (contendedDelay) and never answers a wait=0 collect empty.
-		s.m.contended.Inc()
+	if err != nil {
+		// With ErrContended, other collectors won every candidate tried, and
+		// more may wait: not empty. No hint is marked; the caller tries
+		// again (contendedDelay) and never answers a wait=0 collect empty.
+		s.collectFailed(ctx, mailbox, err)
 		return nil, time.Time{}, err
 	}
-	if err != nil || !haveVersion {
-		return msgs, next, err
+	if !haveVersion {
+		return msgs, next, nil
 	}
 	switch {
 	case len(msgs) > 0:
@@ -216,10 +216,33 @@ func (s *Server) collectOnce(ctx context.Context, mailbox string, max int, force
 func (s *Server) collectRange(ctx context.Context, mailbox, after, upTo string, max int) ([]store.Message, time.Time, error) {
 	s.m.storeQueries.Inc()
 	msgs, next, err := s.st.CollectRange(ctx, mailbox, after, upTo, max, s.cfg.VisibilityTimeout)
-	if errors.Is(err, store.ErrContended) {
-		s.m.contended.Inc() // as collectOnce: the caller tries again
+	if err != nil {
+		s.collectFailed(ctx, mailbox, err) // as collectOnce: the caller tries again
 	}
 	return msgs, next, err
+}
+
+// collectFailed follows a collect the store failed: it gave back the
+// leases it had taken, so messages may be there again before those leases
+// would have ended. A new version voids every empty finding that trusts
+// them, one that another collector has yet to mark included (Clear would
+// let that one in), and collectors parked until then are woken, here and
+// on other processes. After ErrContended nobody is woken: the caller is
+// parked itself, and tries again by its own backoff.
+func (s *Server) collectFailed(ctx context.Context, mailbox string, err error) {
+	if s.hints != nil {
+		if err := s.hints.Bump(context.WithoutCancel(ctx), mailbox); err != nil {
+			s.log.Warn("empty-hint bump failed; collectors may skip messages given back until their hint expires", "err", err)
+		}
+	}
+	if errors.Is(err, store.ErrContended) {
+		s.m.contended.Inc()
+		return
+	}
+	s.hub.notify(mailbox)
+	if s.bus != nil {
+		s.bus.Publish(mailbox)
+	}
 }
 
 // contendedDelay is how soon a collect that lost every candidate to other

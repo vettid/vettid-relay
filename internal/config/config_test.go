@@ -98,6 +98,9 @@ func TestLoadRejects(t *testing.T) {
 		"neg int":        {"RELAY_MAX_PAYLOAD_BYTES": "-1"},
 		"metrics==api":   {"RELAY_LISTEN_ADDR": ":8080", "RELAY_METRICS_ADDR": ":8080"},
 		"log level":      {"RELAY_LOG_LEVEL": "loud"},
+		"part second":    {"RELAY_VISIBILITY_TIMEOUT": "60.5s"},
+		"short lease":    {"RELAY_VISIBILITY_TIMEOUT": "500ms"},
+		"no lease":       {"RELAY_VISIBILITY_TIMEOUT": "0s"},
 	} {
 		if _, err := Load(env(m)); err == nil {
 			t.Errorf("%s: expected error", name)

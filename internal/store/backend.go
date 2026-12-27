@@ -64,7 +64,9 @@ type Backend interface {
 	// Collect leases up to max of the oldest unexpired, unleased messages
 	// for visibility. When it returns no messages, nextVisible is the
 	// earliest time a currently leased message becomes collectable again
-	// (zero if none), so a parked collector can wake for redelivery.
+	// (zero if none), so a parked collector can wake for redelivery. Fewer
+	// than max means that no other message was there to be leased: a
+	// collect that can't say so fails, and gives back what it leased.
 	Collect(ctx context.Context, mailbox string, max int, visibility time.Duration) (msgs []Message, nextVisible time.Time, err error)
 	// CollectRange is Collect restricted to the messages whose id is
 	// greater than after and, unless upTo is empty, not greater than

@@ -48,9 +48,15 @@ func (c *contendedStore) Collect(ctx context.Context, mailbox string, max int, v
 type recordingHints struct {
 	mu     sync.Mutex
 	marked int
+	bumped int
 }
 
-func (h *recordingHints) Bump(context.Context, string) error { return nil }
+func (h *recordingHints) Bump(context.Context, string) error {
+	h.mu.Lock()
+	h.bumped++
+	h.mu.Unlock()
+	return nil
+}
 func (h *recordingHints) Check(context.Context, string) (string, time.Duration, error) {
 	return "v", 0, nil
 }
@@ -100,6 +106,9 @@ func TestCollectContendedNotEmpty(t *testing.T) {
 	if h.marked != 0 {
 		t.Fatalf("%d empty findings recorded after a contended collect", h.marked)
 	}
+	if h.bumped == 0 {
+		t.Fatal("a contended collect gave leases back, and no empty finding was voided")
+	}
 	if f.counter("relay_collect_contended_total") < 3 {
 		t.Fatalf("contended counted %d", f.counter("relay_collect_contended_total"))
 	}
@@ -112,9 +121,11 @@ func (failingStore) Collect(context.Context, string, int, time.Duration) ([]stor
 	return nil, time.Time{}, errors.New("store down")
 }
 
-// A collect the store fails is a 5xx, never an empty answer.
+// A collect the store fails is a 5xx, never an empty answer. It gave back
+// what it had leased, so an empty finding that trusts those leases goes.
 func TestCollectStoreErrorNotEmpty(t *testing.T) {
-	f := newFixture(t, nil)
+	h := &recordingHints{}
+	f := newFixtureWith(t, nil, func(*fixture) []Option { return []Option{WithEmptyHints(h)} })
 	inner := f.newSt
 	f.newSt = func() store.Backend { return failingStore{inner()} }
 	f.restart()
@@ -122,6 +133,11 @@ func TestCollectStoreErrorNotEmpty(t *testing.T) {
 	f.register(owner)
 	if code, b := f.do(req{method: "GET", path: "/v1/mailbox", signer: &owner}); code < 500 {
 		t.Fatalf("%d %s", code, b)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.bumped == 0 || h.marked != 0 {
+		t.Fatalf("empty findings: version raised %d times, %d marked", h.bumped, h.marked)
 	}
 }
 

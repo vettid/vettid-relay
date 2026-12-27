@@ -10,7 +10,7 @@
 //	MB#<mailbox>  A                mailbox: pub, created, [delete_after, successor, preds, deleted, nb, gpk/gsk, tomb_keep, purging/purge_by (fence.go)]
 //	MB#<mailbox>  S                counters: msgs, bytes, blob_bytes, deny; last_id; v; dead_at; nb; rec_*
 //	MB#<mailbox>  M#<ulid>         message: sz, dep, exp, sender, jti, payload (binary)
-//	MB#<mailbox>  L#<ulid>         lease of that message: lease_until
+//	MB#<mailbox>  L#<ulid>         lease of that message: lease_until, by (the collect that took it)
 //	MB#<mailbox>  D#<kind>#<value> denylist entry: exp
 //	MB#<mailbox>  T#<jti>          token quota usage: msgs, bytes, exp
 //	MB#<mailbox>  X#<jti>          consumed one-shot open token: exp

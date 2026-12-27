@@ -2,6 +2,7 @@ package dynamo
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"sort"
@@ -233,30 +234,149 @@ func (s *Store) Collect(ctx context.Context, mailbox string, max int, visibility
 // every message an id above the mailbox's last (see newID), so a range
 // that starts after an id holds exactly the messages deposited after it.
 //
-// When every candidate it tried was leased by another collector first and
-// the walk stopped at max, messages past them were never tried: it walks
-// again (the lost ones are now leased, so each walk reaches further), up
-// to collectPasses times, and then reports store.ErrContended rather than
-// an empty mailbox.
+// An answer with fewer than max messages says that no other message was
+// there to be leased: owners take it for a drained mailbox. So a collect
+// never gives a short batch when it knows better:
+//   - When another collector leased a candidate first and the walk stopped
+//     at max, messages past them were never tried: it walks again for the
+//     rest (the lost ones are now leased, so each walk reaches further).
+//     After collectPasses walks in a row without a message, or half the
+//     visibility timeout, it reports store.ErrContended.
+//   - A lease write that fails for another reason, its repeats included,
+//     fails the whole collect.
+//
+// Both ways out first give back the leases this collect holds or may hold
+// (release): else the owner's next collect, within the visibility
+// timeout, would be short while those messages are still here.
 func (s *Store) CollectRange(ctx context.Context, mailbox, after, upTo string, max int, visibility time.Duration) ([]store.Message, time.Time, error) {
-	for pass := 0; ; pass++ {
-		msgs, next, contended, err := s.collectPass(ctx, mailbox, after, upTo, max, visibility)
-		if err != nil || !contended {
-			return msgs, next, err
+	var tag [16]byte
+	if _, err := rand.Read(tag[:]); err != nil {
+		return nil, time.Time{}, err
+	}
+	by := avB(tag[:])
+	var got []store.Message
+	began := s.now()
+	for empty := 0; ; {
+		p, err := s.collectPass(ctx, mailbox, after, upTo, max, got, visibility, by)
+		got = append(got, p.won...)
+		if err != nil {
+			s.release(ctx, mailbox, append(got, p.unsure...), by)
+			return nil, time.Time{}, err
 		}
-		if pass+1 >= collectPasses {
+		if !p.contended {
+			if len(got) > 0 {
+				sort.Slice(got, func(i, j int) bool { return got[i].ID < got[j].ID })
+				return got, time.Time{}, nil
+			}
+			return nil, p.nextAt, nil
+		}
+		if len(p.won) > 0 {
+			empty = 0
+		} else {
+			empty++
+		}
+		// Half the visibility timeout bounds the walks together: past it,
+		// the first ones' leases could end before the answer is out.
+		if empty >= collectPasses || s.now().Sub(began) >= visibility/2 {
+			s.release(ctx, mailbox, got, by)
 			return nil, time.Time{}, store.ErrContended
 		}
 	}
 }
 
-// collectPasses bounds the walks of one collect that lose every candidate
-// to other collectors.
+// collectPasses bounds the walks in a row of one collect that lose every
+// candidate to other collectors.
 const collectPasses = 4
 
-// collectPass is one walk and lease attempt of CollectRange. contended
-// reports a walk that stopped at max and lost every candidate.
-func (s *Store) collectPass(ctx context.Context, mailbox, after, upTo string, max int, visibility time.Duration) (msgs []store.Message, nextAt time.Time, contended bool, err error) {
+// leaseAttempts is how often one lease write is made when it fails other
+// than by its condition (on top of the SDK's own retries).
+const leaseAttempts = 3
+
+// leaseWorkers bounds a collect's concurrent lease writes.
+const leaseWorkers = 16
+
+// releaseTimeout bounds giving leases back; the caller may be gone.
+const releaseTimeout = 2 * time.Second
+
+// pass is what one walk of CollectRange found.
+type pass struct {
+	won       []store.Message // leased by this collect
+	unsure    []store.Message // the lease write failed: it may still be there
+	nextAt    time.Time       // with none won: the next possible visibility
+	contended bool            // it stopped at max and lost at least one candidate
+}
+
+// lease writes this collect's lease (by) of message id. The condition lets
+// a write that was made, but whose answer was lost, be repeated: without
+// it the repeat reads as another collector's lease.
+func (s *Store) lease(ctx context.Context, mailbox, id string, now, until time.Time, by types.AttributeValue) error {
+	for attempt := 1; ; attempt++ {
+		_, err := s.cfg.DB.PutItem(ctx, &dynamodb.PutItemInput{
+			TableName: &s.cfg.Table,
+			Item: item{
+				"pk": avS(mbPK(mailbox)), "sk": avS(leaseSK(id)), "by": by,
+				"lease_until": avN(ms(until)), "ttl_s": avN(ttlSec(until.Add(time.Hour))),
+			},
+			ConditionExpression:       aws.String("attribute_not_exists(sk) OR lease_until <= :now OR #by = :by"),
+			ExpressionAttributeNames:  map[string]string{"#by": "by"},
+			ExpressionAttributeValues: item{":now": avN(ms(now)), ":by": by},
+		})
+		if err == nil || isCCF(err) || attempt >= leaseAttempts {
+			return err
+		}
+		if backoff(ctx, attempt) != nil {
+			return err
+		}
+	}
+}
+
+// release gives back this collect's (by) leases of msgs, best effort: one
+// that stays ends with the visibility timeout, as when an answer is lost
+// on its way to the owner.
+func (s *Store) release(ctx context.Context, mailbox string, msgs []store.Message, by types.AttributeValue) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	each(len(msgs), func(i int) {
+		for attempt := 1; ; attempt++ {
+			_, err := s.cfg.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+				TableName:                 &s.cfg.Table,
+				Key:                       key(mbPK(mailbox), leaseSK(msgs[i].ID)),
+				ConditionExpression:       aws.String("#by = :by"),
+				ExpressionAttributeNames:  map[string]string{"#by": "by"},
+				ExpressionAttributeValues: item{":by": by},
+			})
+			if err == nil || isCCF(err) || attempt >= leaseAttempts || backoff(ctx, attempt) != nil {
+				return
+			}
+		}
+	})
+}
+
+// each runs f(0) … f(n-1), leaseWorkers at a time, and waits for them.
+func each(n int, f func(i int)) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, leaseWorkers)
+	for i := range n {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			f(i)
+		}()
+	}
+	wg.Wait()
+}
+
+// collectPass is one walk and lease attempt of CollectRange, for what got
+// lacks to max messages. It never takes one that is in got again, even if
+// its lease has ended meanwhile. With an error, the pass still names what
+// it leased.
+func (s *Store) collectPass(ctx context.Context, mailbox, after, upTo string, max int, got []store.Message, visibility time.Duration, by types.AttributeValue) (p pass, err error) {
+	max -= len(got)
+	have := make(map[string]bool, len(got))
+	for _, m := range got {
+		have[m.ID] = true
+	}
 	// Sort-key ranges to walk, in order; BETWEEN is inclusive, so the
 	// lower bound itself (the id `after`) is skipped below.
 	ranges := [][2]string{{"L#", "M$"}}
@@ -267,7 +387,7 @@ func (s *Store) collectPass(ctx context.Context, mailbox, after, upTo string, ma
 		}
 		ranges = [][2]string{{"L#" + after, lhi}, {"M#" + after, mhi}}
 		if "L#"+after > lhi { // an empty range (after >= upTo): BETWEEN would be rejected
-			return nil, time.Time{}, false, nil
+			return p, nil
 		}
 	}
 	now := s.now()
@@ -292,6 +412,9 @@ func (s *Store) collectPass(ctx context.Context, mailbox, after, upTo string, ma
 				leases[sk[2:]] = getN0(it, "lease_until")
 			case strings.HasPrefix(sk, "M#"):
 				id := sk[2:]
+				if have[id] {
+					return true
+				}
 				if getN0(it, "exp") <= nowMS {
 					expired = append(expired, sk)
 					return true
@@ -311,73 +434,55 @@ func (s *Store) collectPass(ctx context.Context, mailbox, after, upTo string, ma
 			}
 			return true
 		}, func() bool { return len(candidates) < max }); err != nil {
-			return nil, time.Time{}, false, err
+			return p, err
 		}
 	}
 	s.dropExpiredMessages(ctx, mailbox, expired, now)
 
 	until := now.Add(visibility)
-	won := make([]bool, len(candidates))
-	var firstErr error
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 16)
+	errs := make([]error, len(candidates))
+	each(len(candidates), func(i int) {
+		errs[i] = s.lease(ctx, mailbox, candidates[i].ID, now, until, by)
+	})
+	lost := false
 	for i, m := range candidates {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			_, err := s.cfg.DB.PutItem(ctx, &dynamodb.PutItemInput{
-				TableName: &s.cfg.Table,
-				Item: item{
-					"pk": avS(mbPK(mailbox)), "sk": avS(leaseSK(m.ID)),
-					"lease_until": avN(ms(until)), "ttl_s": avN(ttlSec(until.Add(time.Hour))),
-				},
-				ConditionExpression:       aws.String("attribute_not_exists(sk) OR lease_until <= :now"),
-				ExpressionAttributeValues: item{":now": avN(nowMS)},
-			})
-			mu.Lock()
-			defer mu.Unlock()
-			switch {
-			case err == nil:
-				won[i] = true
-			case isCCF(err): // another collector leased it first
-			case firstErr == nil:
-				firstErr = err
+		switch {
+		case errs[i] == nil:
+			p.won = append(p.won, m)
+		case isCCF(errs[i]): // another collector leased it first
+			lost = true
+		default:
+			p.unsure = append(p.unsure, m)
+			if err == nil {
+				err = errs[i]
 			}
-		}()
-	}
-	wg.Wait()
-	for i, m := range candidates {
-		if won[i] {
-			msgs = append(msgs, m)
 		}
 	}
-	if len(msgs) == 0 && firstErr != nil {
-		return nil, time.Time{}, false, firstErr
+	if err != nil {
+		return p, err
 	}
-	sort.Slice(msgs, func(i, j int) bool { return msgs[i].ID < msgs[j].ID })
-	if len(msgs) > 0 {
-		return msgs, time.Time{}, false, nil
+	if lost && len(candidates) == max {
+		// The walk stopped at max: more may wait.
+		p.contended = true
+		return p, nil
 	}
-	if len(candidates) == max {
-		// Every candidate lost, and the walk stopped at max: more may wait.
-		return nil, time.Time{}, true, nil
+	if len(p.won) > 0 {
+		return p, nil
 	}
 	// Candidates whose lease another collector won just now are leased
 	// until about now+visibility (by the winner's clock): report that as
 	// the next possible visibility, so a parked collector — and an empty
 	// hint (api.EmptyHints) — never wait past it.
-	if len(candidates) > 0 {
-		lost := ms(until.Add(time.Second))
-		if next == 0 || lost < next {
-			next = lost
+	if lost {
+		l := ms(until.Add(time.Second))
+		if next == 0 || l < next {
+			next = l
 		}
 	}
-	if next == 0 {
-		return nil, time.Time{}, false, nil
+	if next != 0 {
+		p.nextAt = fromMS(next)
 	}
-	return nil, fromMS(next), false, nil
+	return p, nil
 }
 
 // walk runs the query page by page, handing each item to visit, for as
