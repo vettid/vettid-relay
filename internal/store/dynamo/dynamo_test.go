@@ -505,6 +505,54 @@ func TestCollectProgressResetsContended(t *testing.T) {
 	wantIDs(t, got, []string{ids[6], ids[13], ids[14]})
 }
 
+// When another collector wins everything there is, the answer names the
+// time its leases end, so that a waiting collector looks again then.
+func TestCollectLostAllNamesNextTime(t *testing.T) {
+	s, ids := racingStore(t, 20)
+	got, next, err := s.Collect(ctx, "a", 100, time.Minute)
+	now := storetest.NewClock().Now()
+	if err != nil || len(got) != 0 || next.Before(now.Add(time.Minute)) || next.After(now.Add(time.Minute+5*time.Second)) {
+		t.Fatalf("%d of %d messages, next %v (now %v), err %v", len(got), len(ids), next, now, err)
+	}
+}
+
+// cancelDB fails every lease write and cancels the caller at the first.
+type cancelDB struct {
+	dynamo.DB
+	cancel func()
+}
+
+func (d *cancelDB) PutItem(ctx context.Context, in *dynamodb.PutItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	if sk, _ := in.Item["sk"].(*types.AttributeValueMemberS); d.cancel != nil && sk != nil && strings.HasPrefix(sk.Value, "L#") {
+		d.cancel()
+		return nil, errors.New("no answer")
+	}
+	return d.DB.PutItem(ctx, in, opts...)
+}
+
+// A lease write that failed and can't be repeated, the caller gone, is not
+// a lease won.
+func TestCollectCanceledRepeatIsNoLease(t *testing.T) {
+	db := ddblocal.Client(t)
+	d := &cancelDB{DB: db}
+	s, err := dynamo.New(dynamo.Config{Table: ddblocal.Table(t, db), DB: d, S3: fakes3.New(t).Client(), Bucket: "b", Now: storetest.NewClock().Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Register(ctx, "a", make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Deposit(ctx, "a", "s", []byte("x"), time.Hour, store.Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d.cancel = cancel
+	if got, _, err := s.Collect(cctx, "a", 10, time.Minute); err == nil || len(got) != 0 {
+		t.Fatalf("%d messages, err %v", len(got), err)
+	}
+}
+
 // slowDB lets time pass before each query after the first.
 type slowDB struct {
 	dynamo.DB

@@ -106,6 +106,9 @@ func TestCollectContendedNotEmpty(t *testing.T) {
 	if h.marked != 0 {
 		t.Fatalf("%d empty findings recorded after a contended collect", h.marked)
 	}
+	if h.bumped == 0 {
+		t.Fatal("a contended collect gave leases back, and no empty finding was voided")
+	}
 	if f.counter("relay_collect_contended_total") < 3 {
 		t.Fatalf("contended counted %d", f.counter("relay_collect_contended_total"))
 	}
