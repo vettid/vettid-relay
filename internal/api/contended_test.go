@@ -46,8 +46,9 @@ func (c *contendedStore) Collect(ctx context.Context, mailbox string, max int, v
 // recordingHints is an EmptyHints that never reports empty and records
 // the findings it is told.
 type recordingHints struct {
-	mu     sync.Mutex
-	marked int
+	mu      sync.Mutex
+	marked  int
+	cleared int
 }
 
 func (h *recordingHints) Bump(context.Context, string) error { return nil }
@@ -59,7 +60,11 @@ func (h *recordingHints) MarkEmpty(context.Context, string, string, time.Duratio
 	h.marked++
 	h.mu.Unlock()
 }
-func (h *recordingHints) Clear(context.Context, string) {}
+func (h *recordingHints) Clear(context.Context, string) {
+	h.mu.Lock()
+	h.cleared++
+	h.mu.Unlock()
+}
 
 // A collect the store answers ErrContended is never answered empty
 // (RELAY-PROTOCOL §6.3): a wait=0 collect tries again and gets the
@@ -112,9 +117,11 @@ func (failingStore) Collect(context.Context, string, int, time.Duration) ([]stor
 	return nil, time.Time{}, errors.New("store down")
 }
 
-// A collect the store fails is a 5xx, never an empty answer.
+// A collect the store fails is a 5xx, never an empty answer. It gave back
+// what it had leased, so an empty finding that trusts those leases goes.
 func TestCollectStoreErrorNotEmpty(t *testing.T) {
-	f := newFixture(t, nil)
+	h := &recordingHints{}
+	f := newFixtureWith(t, nil, func(*fixture) []Option { return []Option{WithEmptyHints(h)} })
 	inner := f.newSt
 	f.newSt = func() store.Backend { return failingStore{inner()} }
 	f.restart()
@@ -122,6 +129,11 @@ func TestCollectStoreErrorNotEmpty(t *testing.T) {
 	f.register(owner)
 	if code, b := f.do(req{method: "GET", path: "/v1/mailbox", signer: &owner}); code < 500 {
 		t.Fatalf("%d %s", code, b)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cleared == 0 || h.marked != 0 {
+		t.Fatalf("empty findings: %d cleared, %d marked", h.cleared, h.marked)
 	}
 }
 

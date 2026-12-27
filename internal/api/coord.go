@@ -187,15 +187,22 @@ func (s *Server) collectOnce(ctx context.Context, mailbox string, max int, force
 	}
 	s.m.storeQueries.Inc()
 	msgs, next, err := s.st.Collect(ctx, mailbox, max, s.cfg.VisibilityTimeout)
-	if errors.Is(err, store.ErrContended) {
-		// Other collectors won every candidate tried, and more may wait:
-		// not empty. No hint is marked; the caller tries again
-		// (contendedDelay) and never answers a wait=0 collect empty.
-		s.m.contended.Inc()
+	if err != nil {
+		// The store gave back what it had leased: a hint another collector
+		// marked meanwhile may trust those leases.
+		if s.hints != nil {
+			s.hints.Clear(context.WithoutCancel(ctx), mailbox)
+		}
+		if errors.Is(err, store.ErrContended) {
+			// Other collectors won every candidate tried, and more may wait:
+			// not empty. No hint is marked; the caller tries again
+			// (contendedDelay) and never answers a wait=0 collect empty.
+			s.m.contended.Inc()
+		}
 		return nil, time.Time{}, err
 	}
-	if err != nil || !haveVersion {
-		return msgs, next, err
+	if !haveVersion {
+		return msgs, next, nil
 	}
 	switch {
 	case len(msgs) > 0:

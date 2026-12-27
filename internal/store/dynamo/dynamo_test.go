@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -166,7 +168,8 @@ type racingDB struct {
 	dynamo.DB
 	mu   sync.Mutex
 	lose int
-	fail error // when set, every lease write fails with it (not a lost race)
+	take map[string]bool // lease items the other collector wins
+	fail error           // when set, every lease write fails with it (not a lost race)
 }
 
 func (r *racingDB) PutItem(ctx context.Context, in *dynamodb.PutItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
@@ -176,8 +179,8 @@ func (r *racingDB) PutItem(ctx context.Context, in *dynamodb.PutItemInput, opts 
 		r.mu.Unlock()
 		return nil, fail
 	}
-	steal := sk != nil && strings.HasPrefix(sk.Value, "L#") && r.lose > 0
-	if steal {
+	steal := sk != nil && strings.HasPrefix(sk.Value, "L#") && (r.lose > 0 || r.take[sk.Value])
+	if steal && r.lose > 0 {
 		r.lose--
 	}
 	r.mu.Unlock()
@@ -185,7 +188,9 @@ func (r *racingDB) PutItem(ctx context.Context, in *dynamodb.PutItemInput, opts 
 		return r.DB.PutItem(ctx, in, opts...)
 	}
 	theirs := *in
-	theirs.ConditionExpression, theirs.ExpressionAttributeValues = nil, nil
+	theirs.Item = maps.Clone(in.Item)
+	theirs.Item["by"] = &types.AttributeValueMemberB{Value: []byte("another collector")}
+	theirs.ConditionExpression, theirs.ExpressionAttributeNames, theirs.ExpressionAttributeValues = nil, nil, nil
 	if _, err := r.DB.PutItem(ctx, &theirs, opts...); err != nil {
 		return nil, err
 	}
@@ -259,6 +264,254 @@ func TestCollectLeaseWriteError(t *testing.T) {
 	got, _, err := s.Collect(ctx, "a", 3, time.Minute)
 	if err == nil || errors.Is(err, store.ErrContended) || len(got) != 0 {
 		t.Fatalf("%d messages, err %v", len(got), err)
+	}
+}
+
+// leaseFaultDB makes the lease writes of one message fail.
+type leaseFaultDB struct {
+	dynamo.DB
+	mu       sync.Mutex
+	sk       string // the lease item whose writes fail
+	fails    int    // how many of them
+	applied  bool   // the write is made, only its answer is lost
+	keep     bool   // deletes of leases fail too
+	onDelete func() // called before the first delete of a lease
+}
+
+func (f *leaseFaultDB) PutItem(ctx context.Context, in *dynamodb.PutItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	sk, _ := in.Item["sk"].(*types.AttributeValueMemberS)
+	f.mu.Lock()
+	hit := sk != nil && sk.Value == f.sk && f.fails > 0
+	if hit {
+		f.fails--
+	}
+	applied := f.applied
+	f.mu.Unlock()
+	if !hit {
+		return f.DB.PutItem(ctx, in, opts...)
+	}
+	if applied {
+		if _, err := f.DB.PutItem(ctx, in, opts...); err != nil {
+			return nil, err
+		}
+	}
+	return nil, errors.New("no answer")
+}
+
+func (f *leaseFaultDB) DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	if sk, _ := in.Key["sk"].(*types.AttributeValueMemberS); sk != nil && strings.HasPrefix(sk.Value, "L#") {
+		f.mu.Lock()
+		on, keep := f.onDelete, f.keep
+		f.onDelete = nil
+		f.mu.Unlock()
+		if on != nil {
+			on()
+		}
+		if keep {
+			return nil, errors.New("no answer")
+		}
+	}
+	return f.DB.DeleteItem(ctx, in, opts...)
+}
+
+// leaseFaultStore is a store with n messages in mailbox "a".
+func leaseFaultStore(t *testing.T, n int) (*dynamo.Store, []string, *leaseFaultDB, *storetest.Clock) {
+	t.Helper()
+	db := ddblocal.Client(t)
+	f := &leaseFaultDB{DB: db}
+	c := storetest.NewClock()
+	s, err := dynamo.New(dynamo.Config{Table: ddblocal.Table(t, db), DB: f, S3: fakes3.New(t).Client(), Bucket: "b", Now: c.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Register(ctx, "a", make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for i := range n {
+		m, err := s.Deposit(ctx, "a", "s", []byte{byte(i)}, time.Hour, store.Limits{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, m.ID)
+	}
+	return s, ids, f, c
+}
+
+func wantIDs(t *testing.T, got []store.Message, want []string) {
+	t.Helper()
+	var ids []string
+	for _, m := range got {
+		ids = append(ids, m.ID)
+	}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("got %v, want %v", ids, want)
+	}
+}
+
+// One lease write of several that keeps failing fails the collect: the
+// owner would take the others alone for all there is. The leases taken are
+// given back, so that the next collect has every message at once.
+func TestCollectOneLeaseFailsNoShortBatch(t *testing.T) {
+	for _, applied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("applied=%v", applied), func(t *testing.T) {
+			s, ids, f, _ := leaseFaultStore(t, 5)
+			f.sk, f.fails, f.applied = "L#"+ids[2], 1000, applied
+			got, next, err := s.Collect(ctx, "a", 10, time.Minute)
+			if err == nil || errors.Is(err, store.ErrContended) || len(got) != 0 || !next.IsZero() {
+				t.Fatalf("%d messages, next %v, err %v", len(got), next, err)
+			}
+			f.mu.Lock()
+			f.fails = 0
+			f.mu.Unlock()
+			got, _, err = s.Collect(ctx, "a", 10, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantIDs(t, got, ids)
+		})
+	}
+}
+
+// A lease write that fails once is repeated; when the first had been made
+// and only its answer was lost, the repeat is this collect's own lease,
+// not another collector's.
+func TestCollectLeaseWriteRepeated(t *testing.T) {
+	for _, applied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("applied=%v", applied), func(t *testing.T) {
+			s, ids, f, _ := leaseFaultStore(t, 5)
+			f.sk, f.fails, f.applied = "L#"+ids[2], 1, applied
+			got, _, err := s.Collect(ctx, "a", 10, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantIDs(t, got, ids)
+		})
+	}
+}
+
+// Leases that can't be given back end with the visibility timeout.
+func TestCollectReleaseFails(t *testing.T) {
+	s, ids, f, c := leaseFaultStore(t, 3)
+	f.sk, f.fails, f.keep = "L#"+ids[1], 1000, true
+	if got, _, err := s.Collect(ctx, "a", 10, time.Minute); err == nil {
+		t.Fatalf("%d messages, no error", len(got))
+	}
+	f.mu.Lock()
+	f.fails = 0
+	f.mu.Unlock()
+	c.Add(time.Minute + time.Second)
+	got, _, err := s.Collect(ctx, "a", 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIDs(t, got, ids)
+}
+
+// The leases are given back even if the caller has gone.
+func TestCollectReleasesAfterCancel(t *testing.T) {
+	s, ids, f, _ := leaseFaultStore(t, 3)
+	f.sk, f.fails = "L#"+ids[1], 1000
+	cctx, cancel := context.WithCancel(ctx)
+	f.onDelete = cancel
+	if got, _, err := s.Collect(cctx, "a", 10, time.Minute); err == nil {
+		t.Fatalf("%d messages, no error", len(got))
+	}
+	f.mu.Lock()
+	f.fails = 0
+	f.mu.Unlock()
+	got, _, err := s.Collect(ctx, "a", 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIDs(t, got, ids)
+}
+
+// Giving back takes only this collect's leases: a lease that lapsed and
+// was taken by another collector meanwhile stays the other's.
+func TestCollectReleasesOnlyItsOwn(t *testing.T) {
+	s, ids, f, c := leaseFaultStore(t, 3)
+	f.sk, f.fails = "L#"+ids[1], 1000
+	var theirs []store.Message
+	f.onDelete = func() {
+		f.mu.Lock()
+		f.fails = 0
+		f.mu.Unlock()
+		c.Add(time.Minute + time.Second)
+		theirs, _, _ = s.Collect(ctx, "a", 10, time.Minute)
+	}
+	if got, _, err := s.Collect(ctx, "a", 10, time.Minute); err == nil {
+		t.Fatalf("%d messages, no error", len(got))
+	}
+	wantIDs(t, theirs, ids)
+	if got, next, err := s.Collect(ctx, "a", 10, time.Minute); err != nil || len(got) != 0 || next.IsZero() {
+		t.Fatalf("%d messages, next %v, err %v: the other collector's leases are gone", len(got), next, err)
+	}
+}
+
+// A collect that loses some of its candidates, its walk cut at max, walks
+// on for the rest instead of giving a short batch.
+func TestCollectFillsUpAfterLosingSome(t *testing.T) {
+	for _, lose := range []int{1, 2, 4, 7} {
+		s, ids := racingStore(t, lose)
+		got, _, err := s.Collect(ctx, "a", 3, time.Minute)
+		if err != nil || len(got) != 3 {
+			t.Fatalf("lose %d: %d messages (%v)", lose, len(got), err)
+		}
+		if !slices.IsSortedFunc(got, func(a, b store.Message) int { return strings.Compare(a.ID, b.ID) }) {
+			t.Fatalf("lose %d: not in order", lose)
+		}
+		rest, _, err := s.Collect(ctx, "a", 100, time.Minute)
+		if err != nil || len(rest) != len(ids)-3-lose {
+			t.Fatalf("lose %d: then %d messages (%v), want %d", lose, len(rest), err, len(ids)-3-lose)
+		}
+	}
+}
+
+// taking makes another collector win the messages numbered in nums.
+func (r *racingDB) taking(ids []string, nums ...int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.take = map[string]bool{}
+	for _, n := range nums {
+		r.take["L#"+ids[n]] = true
+	}
+}
+
+// A collect that has some messages and then keeps losing gives them back
+// with its ErrContended: they are there for the next collect at once.
+func TestCollectContendedGivesBack(t *testing.T) {
+	s, ids, r := racingStoreDB(t, 0)
+	r.taking(ids, 1, 2, 3, 4, 5)
+	got, next, err := s.Collect(ctx, "a", 2, time.Minute)
+	if !errors.Is(err, store.ErrContended) || len(got) != 0 || !next.IsZero() {
+		t.Fatalf("%d messages, next %v, err %v", len(got), next, err)
+	}
+	got, _, err = s.Collect(ctx, "a", 2, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIDs(t, got, []string{ids[0], ids[6]})
+}
+
+// Only walks in a row without a message count towards ErrContended.
+func TestCollectProgressResetsContended(t *testing.T) {
+	s, ids, r := racingStoreDB(t, 0)
+	r.taking(ids, 0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12)
+	got, _, err := s.Collect(ctx, "a", 3, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIDs(t, got, []string{ids[6], ids[13], ids[14]})
+}
+
+// Losing some near the end of the mailbox is a true short batch: nothing
+// else is there to be leased.
+func TestCollectShortWhenNothingElse(t *testing.T) {
+	s, ids := racingStore(t, 2)
+	got, _, err := s.Collect(ctx, "a", 100, time.Minute)
+	if err != nil || len(got) != len(ids)-2 {
+		t.Fatalf("%d messages (%v)", len(got), err)
 	}
 }
 
