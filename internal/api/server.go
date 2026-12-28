@@ -22,7 +22,8 @@ const ProtocolVersion = "0.14.1"
 
 // Server is the relay API.
 type Server struct {
-	pc    *pairCodes // code claims (§6.9.1); nil when the relay offers none
+	pc    *pairCodes // code claims (§6.9.1); nil when the relay can offer none
+	pcSrc *pcSource  // the pair-code key's Secrets Manager source, if any
 	cfg   config.Config
 	st    store.Backend
 	blobs store.BlobStore
@@ -217,6 +218,7 @@ func New(cfg config.Config, st store.Backend, log *slog.Logger, reg *metrics.Reg
 		s.pruneNetClocks(now)
 	})
 	s.every(time.Minute, func(time.Time) { s.reportLimits() })
+	s.startPairCodeKey(reg)
 	return s
 }
 
@@ -235,10 +237,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/claim/{claim_id}", s.handleClaimGet)
 	s.mux.HandleFunc("DELETE /v1/claim/{claim_id}", s.handleClaimDelete)
 	if s.pc != nil {
-		s.mux.HandleFunc("GET /v1/pair-code/salts", s.handlePairCodeSalts)
-		s.mux.HandleFunc("PUT /v1/pair-code/{claim_id}", s.handlePairCodePut)
-		s.mux.HandleFunc("POST /v1/pair-code/redeem", s.handlePairCodeRedeem)
-		s.mux.HandleFunc("DELETE /v1/pair-code/{claim_id}", s.handlePairCodeDelete)
+		s.mux.HandleFunc("GET /v1/pair-code/salts", s.withKey(s.handlePairCodeSalts))
+		s.mux.HandleFunc("PUT /v1/pair-code/{claim_id}", s.withKey(s.handlePairCodePut))
+		s.mux.HandleFunc("POST /v1/pair-code/redeem", s.withKey(s.handlePairCodeRedeem))
+		s.mux.HandleFunc("DELETE /v1/pair-code/{claim_id}", s.withKey(s.handlePairCodeDelete))
 	}
 	if s.cfg.BlobsEnabled {
 		s.mux.HandleFunc("PUT /v1/blob/{mailbox_id}", s.handleBlobPut)

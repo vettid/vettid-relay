@@ -11,11 +11,13 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 
 	"github.com/vettid/vettid-relay/internal/api"
 	"github.com/vettid/vettid-relay/internal/config"
 	"github.com/vettid/vettid-relay/internal/coord"
 	"github.com/vettid/vettid-relay/internal/metrics"
+	"github.com/vettid/vettid-relay/internal/secretkey"
 	"github.com/vettid/vettid-relay/internal/store"
 	"github.com/vettid/vettid-relay/internal/store/dynamo"
 )
@@ -112,4 +114,22 @@ func openCoord(ctx context.Context, cfg config.Config, reg *metrics.Registry) (*
 		cc.Region, cc.Credentials = awsCfg.Region, awsCfg.Credentials
 	}
 	return coord.Open(ctx, cc, reg)
+}
+
+// pairCodeKeySource reads the pair-code key from the secret
+// RELAY_PAIR_CODE_KEY_SECRET_ARN with the task's own AWS credentials. An
+// AWS configuration that can't be loaded is a failed read like any
+// other: pair codes stay off, and the relay starts.
+func pairCodeKeySource(ctx context.Context, cfg config.Config) api.PairCodeKeySource {
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
+	if err != nil {
+		return func(context.Context) (config.Secret, string) {
+			return config.Secret{}, "the AWS configuration can't be loaded"
+		}
+	}
+	sm := secretsmanager.NewFromConfig(awsCfg)
+	arn := cfg.PairCodeKeySecretARN
+	return func(ctx context.Context) (config.Secret, string) {
+		return secretkey.Read(ctx, sm, arn, config.PairCodeKeyReadTimeout)
+	}
 }

@@ -149,7 +149,7 @@ func (s *Server) limits() limitsBody {
 		MaxClaimBytes:               s.cfg.MaxClaimBytes,
 		ClaimTTLSeconds:             int64(s.cfg.ClaimTTL / time.Second),
 		ReportsTombstones:           true,
-		PairCodes:                   s.pc != nil,
+		PairCodes:                   s.pc != nil && s.pc.current() != nil,
 	}
 	if s.cfg.BlobsEnabled {
 		mb, ttl := s.cfg.MaxBlobBytes, int64(s.cfg.BlobTTL/time.Second)

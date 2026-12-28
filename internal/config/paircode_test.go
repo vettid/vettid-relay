@@ -119,3 +119,36 @@ func TestPairCodeKeyNeverPrints(t *testing.T) {
 		t.Fatal("no [secret]")
 	}
 }
+
+// RELAY_PAIR_CODE_KEY_SECRET_ARN is kept only when neither
+// RELAY_PAIR_CODE_KEY_FILE nor RELAY_PAIR_CODE_KEY is set (even one that
+// can't be used wins), and only with an open-token limit of 660 s or more.
+func TestPairCodeKeySecretARN(t *testing.T) {
+	const arn = "arn:aws:secretsmanager:eu-west-1:000000000000:secret:relay-pair-code-key"
+	b64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x6b}, 32))
+	for _, c := range []struct {
+		name    string
+		env     map[string]string
+		arn     string
+		problem string
+	}{
+		{"the ARN", map[string]string{"RELAY_PAIR_CODE_KEY_SECRET_ARN": " " + arn + " "}, arn, ""},
+		{"blank", map[string]string{"RELAY_PAIR_CODE_KEY_SECRET_ARN": " "}, "", "no RELAY_PAIR_CODE_KEY_FILE"},
+		{"the key wins", map[string]string{"RELAY_PAIR_CODE_KEY_SECRET_ARN": arn, "RELAY_PAIR_CODE_KEY": b64}, "", ""},
+		{"a bad key wins", map[string]string{"RELAY_PAIR_CODE_KEY_SECRET_ARN": arn, "RELAY_PAIR_CODE_KEY": "x"}, "", "RELAY_PAIR_CODE_KEY: not a base64 key"},
+		{"a missing file wins", map[string]string{"RELAY_PAIR_CODE_KEY_SECRET_ARN": arn, "RELAY_PAIR_CODE_KEY_FILE": filepath.Join(t.TempDir(), "none")}, "", "RELAY_PAIR_CODE_KEY_FILE: the file can't be read"},
+		{"a short limit", map[string]string{"RELAY_PAIR_CODE_KEY_SECRET_ARN": arn, "RELAY_OPEN_TOKEN_MAX_LIFETIME": "600s"}, "", "RELAY_OPEN_TOKEN_MAX_LIFETIME is 600s"},
+	} {
+		e := map[string]string{"RELAY_OPEN_TOKEN_MAX_LIFETIME": "660s"}
+		for k, v := range c.env {
+			e[k] = v
+		}
+		cfg, err := Load(env(e))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if cfg.PairCodeKeySecretARN != c.arn || !strings.HasPrefix(cfg.PairCodeKeyProblem, c.problem) || (c.problem == "") != (cfg.PairCodeKeyProblem == "") {
+			t.Errorf("%s: arn %q, problem %q", c.name, cfg.PairCodeKeySecretARN, cfg.PairCodeKeyProblem)
+		}
+	}
+}

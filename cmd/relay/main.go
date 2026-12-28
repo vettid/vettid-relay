@@ -197,6 +197,9 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, ready chan<- 
 		}
 	}
 
+	if cfg.PairCodeKeySecretARN != "" {
+		opts = append(opts, api.WithPairCodeKeySource(pairCodeKeySource(openCtx, cfg)))
+	}
 	srv := api.New(cfg, st, log, reg, opts...)
 	defer srv.Close()
 	if bus != nil {

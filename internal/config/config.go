@@ -98,6 +98,14 @@ type Config struct {
 	PairCodeKey        Secret
 	PairCodeKeyProblem string
 
+	// PairCodeKeySecretARN (RELAY_PAIR_CODE_KEY_SECRET_ARN) names a
+	// Secrets Manager secret holding k_pc, read by the relay itself at
+	// start and again every PairCodeKeyReread (cmd/relay). Used only when
+	// neither RELAY_PAIR_CODE_KEY_FILE nor RELAY_PAIR_CODE_KEY is set.
+	// The relay starts whether or not it can be read: until it reads,
+	// pair codes are off (chosen; not in the spec).
+	PairCodeKeySecretARN string
+
 	// Rate limits (spec §7.2). Per client network (IPv4 address / IPv6 /64)
 	// only before a request is authenticated; per key after.
 	RateIPPerSec       float64 // RELAY_RATE_IP_RPS: flood guard on /v1/, per network (shared by all processes)
@@ -521,10 +529,15 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	dur("RELAY_EMPTY_SKIP_MAX", &c.EmptySkipMax)
 
 	c.PairCodeKey, c.PairCodeKeyProblem = pairCodeKey(lookup)
-	if len(c.PairCodeKey.Bytes()) > 0 && c.OpenTokenMaxLifetime < PairCodeOpenTokenMin {
+	if v, ok := lookup("RELAY_PAIR_CODE_KEY_SECRET_ARN"); ok && strings.TrimSpace(v) != "" &&
+		len(c.PairCodeKey.Bytes()) == 0 && strings.HasPrefix(c.PairCodeKeyProblem, "no ") {
+		// Neither of the other two is set: the secret is read at start.
+		c.PairCodeKeySecretARN, c.PairCodeKeyProblem = strings.TrimSpace(v), ""
+	}
+	if (len(c.PairCodeKey.Bytes()) > 0 || c.PairCodeKeySecretARN != "") && c.OpenTokenMaxLifetime < PairCodeOpenTokenMin {
 		// Every code pairing would be refused (the vault answers
 		// claim_unavailable), so the relay offers none, and says why.
-		c.PairCodeKey = Secret{}
+		c.PairCodeKey, c.PairCodeKeySecretARN = Secret{}, ""
 		c.PairCodeKeyProblem = PairCodeLifetimeProblem(c.OpenTokenMaxLifetime)
 	}
 
@@ -560,6 +573,16 @@ func (s Secret) LogValue() slog.Value { return slog.StringValue(s.String()) }
 // NewSecret wraps b (tests).
 func NewSecret(b []byte) Secret { return Secret{b: b} }
 
+// PairCodeKeyReread is how often the relay reads
+// RELAY_PAIR_CODE_KEY_SECRET_ARN again (chosen; not in the spec): pair
+// codes come on by themselves this long at most after the secret can be
+// read, and a changed key takes over this long at most after it changed.
+const PairCodeKeyReread = 5 * time.Minute
+
+// PairCodeKeyReadTimeout bounds each read of
+// RELAY_PAIR_CODE_KEY_SECRET_ARN (chosen; not in the spec).
+const PairCodeKeyReadTimeout = 5 * time.Second
+
 // pairCodeKey reads k_pc: the file named by RELAY_PAIR_CODE_KEY_FILE,
 // else RELAY_PAIR_CODE_KEY. A key that is not base64 of exactly 32 bytes
 // is no key, and the problem names the variable only.
@@ -577,11 +600,21 @@ func pairCodeKey(lookup func(string) (string, bool)) (Secret, string) {
 	} else {
 		return Secret{}, "no RELAY_PAIR_CODE_KEY_FILE or RELAY_PAIR_CODE_KEY"
 	}
-	k, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
-	if err != nil || len(k) != 32 {
+	k, ok := ParsePairCodeKey(raw)
+	if !ok {
 		return Secret{}, name + ": not a base64 key of 32 bytes"
 	}
-	return Secret{b: k}, ""
+	return k, ""
+}
+
+// ParsePairCodeKey reads k_pc from its text form: base64 of exactly 32
+// bytes, with spaces around it allowed. Anything else is no key.
+func ParsePairCodeKey(raw string) (Secret, bool) {
+	k, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil || len(k) != 32 {
+		return Secret{}, false
+	}
+	return Secret{b: k}, true
 }
 
 // Validate checks cross-field invariants.

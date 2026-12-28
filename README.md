@@ -136,6 +136,7 @@ start, not wrapped.
 | `RELAY_MAX_CLAIM_BYTES` | `16384` | `max_claim_bytes` (§6.9). This is the maximum claim body, and a code claim's blob (§6.9.1). |
 | `RELAY_PAIR_CODE_KEY_FILE` | | A file holding the pair-code key `k_pc` (§6.9.1): 32 random bytes, base64. With it the relay offers code claims (`"pair_codes": true` in `limits`); without it, with a key that isn't exactly 32 bytes, or with `RELAY_OPEN_TOKEN_MAX_LIFETIME` under `660s` (a vault mints a code pairing's open token for 660 s, VAULT-MESSAGING §6.7.2 and vettid-vault `vault/paircode.go`: the code's 600 s and the token's backdate), it offers none, its pair-code routes answer `404 not_found`, and one line at start says why (naming the variable, never the value). Keep the key in a secret store and give it to the relay as a file (a mounted or injected secret); every relay process of a shared store needs the same one. The key is never logged, and a config printed in full shows `[secret]`. `RELAY_BASE_URL` must then have a canonical `https` form (§6.9.1 `r`). See "Pair-code key" below. |
 | `RELAY_PAIR_CODE_KEY` | | The key itself, base64, for local runs only. `RELAY_PAIR_CODE_KEY_FILE` wins if both are set. |
+| `RELAY_PAIR_CODE_KEY_SECRET_ARN` | | A Secrets Manager secret whose text is the key, base64. The relay reads it itself, with its own AWS credentials (an ECS task role), at start and every 5 minutes, each read within 5 s; used only when neither variable above is set. The relay starts whatever the read gives. Until a read succeeds, pair codes are off as without a key, with one warning per read: `pair codes are off: key unreadable` with `var` and `kind` (`the secret is missing`, `access denied`, `timed out`, `not a base64 key of 32 bytes`, `the secret can't be read`), and `relay_pair_code_key_unreadable` is 1. Once a key is in use, a failed read keeps it (`pair-code key not read again: the key in use stays`). A changed secret is a rotation (see "Pair-code key"). `relay_pair_codes_on` is 1 while the relay holds a key. The relay needs `secretsmanager:GetSecretValue` on that secret only (and `kms:Decrypt` if it is encrypted with a customer key). |
 | `RELAY_CLAIM_TTL` | `900s` | `claim_ttl_seconds` (§6.9). It's the longest TTL a creator may request with `PUT /v1/claim/ttl/<seconds>`. Up to 7 days is recommended. A bare `PUT /v1/claim` gets min(900 s, this). |
 | `RELAY_RATE_IP_RPS` / `RELAY_RATE_IP_BURST` | `100` / `300` | Flood guard on `/v1/*` per client network (the IPv4 address or the IPv6 /64), applied before any parsing. One address may carry a whole vault host: see [Rate limiting](#rate-limiting) for when to raise it. |
 | `RELAY_RATE_KEY_RPS` / `RELAY_RATE_KEY_BURST` | `20` / `100` | Per-key bucket, applied once a request is authenticated: owner routes, registration and mailbox deletion. Keyed by the signing key. |
@@ -594,7 +595,11 @@ code pairing's open token for 660 s, and with the default `600s` the
 relay sets the key aside, offers no code claims and logs a warning.
 
 - **Rotating** (only when it may be exposed): give every process the new
-  key and restart them. Each code claim is filed under the key id of the
+  key and restart them. With `RELAY_PAIR_CODE_KEY_SECRET_ARN`, change the
+  secret instead: each process takes the new key at its next read, 5
+  minutes at most later, and logs `pair-code key changed` with the old
+  and new key ids. Until all have read it, a code made on a process with
+  one key fails on a process with the other. Each code claim is filed under the key id of the
   key that made it (the first 8 bytes of `HMAC-SHA-256(k_pc,
   "vettid/pair-code/1/key-id")`, logged at start), and a redeem looks only
   under the current one, so every live code claim is unredeemable at once.
@@ -603,7 +608,9 @@ relay sets the key aside, offers no code claims and logs a warning.
   fail and get new ones. (Chosen; the spec's "deletes all live code claims"
   is being corrected to this.)
 - **Removing** it turns code claims off; the routes answer `404
-  not_found` and the vaults fall back to the link.
+  not_found` and the vaults fall back to the link. With
+  `RELAY_PAIR_CODE_KEY_SECRET_ARN`, deleting the secret doesn't: a process
+  keeps the key it holds until it restarts.
 
 The hourly lookup salt's nonce is random, stored in the store the first
 time its hour is listed (2 minutes before it starts), and never derived
