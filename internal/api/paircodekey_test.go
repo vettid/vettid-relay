@@ -310,16 +310,23 @@ func TestPairCodeKeyHeldRequestKeepsItsKey(t *testing.T) {
 	oldKey := f.s.pc.current().key
 	swap := func(k []byte) func() { return func() { f.s.pc.setKey(k) } }
 
-	// A put held while the key changes files its claim under the old key.
+	// A put held while the key changes files its claim under the old key:
+	// an ordinary redeem under the old key finds it.
 	put := putBody(salt, tagOf(1), "bundle")
 	if code, b := f.held(f.build(req{method: "PUT", path: "/v1/pair-code/" + pcID1, body: put, signer: &a}), put, swap(testPairKey2)); code/100 != 2 {
 		t.Fatalf("held put: %d %s", code, b)
 	}
 	f.s.pc.setKey(oldKey)
+	if code, b, _ := f.redeem(redeemBody(tagEntry(salt, tagOf(1)))); code != http.StatusOK {
+		t.Fatalf("redeem after a held put: %d %s", code, b)
+	}
 
-	// A redeem held while the key changes still finds that claim: it uses
-	// the old key it started with.
-	rd := redeemBody(tagEntry(salt, tagOf(1)))
+	// A claim filed under the old key by an ordinary put: a redeem held
+	// while the key changes still finds it, with the old key it started with.
+	if code, b := f.do(req{method: "PUT", path: "/v1/pair-code/" + pcID2, body: putBody(salt, tagOf(2), "bundle2"), signer: &a}); code/100 != 2 {
+		t.Fatalf("put: %d %s", code, b)
+	}
+	rd := redeemBody(tagEntry(salt, tagOf(2)))
 	if code, b := f.held(f.build(req{method: "POST", path: "/v1/pair-code/redeem", body: rd}), rd, swap(testPairKey2)); code != http.StatusOK {
 		t.Fatalf("held redeem: %d %s", code, b)
 	}

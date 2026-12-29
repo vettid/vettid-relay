@@ -21,14 +21,23 @@ import (
 	client "github.com/vettid/vettid-relay/relayclient"
 )
 
+// handedOut keeps every address freeAddr gave: the port is free again once
+// its listener closes, so the system may offer it twice.
+var handedOut sync.Map
+
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		l.Close()
+		if _, dup := handedOut.LoadOrStore(addr, true); !dup {
+			return addr
+		}
 	}
-	defer l.Close()
-	return l.Addr().String()
 }
 
 func TestLifecycle(t *testing.T) {
