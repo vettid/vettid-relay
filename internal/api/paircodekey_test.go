@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,15 +58,15 @@ var testPairKey2 = bytes.Repeat([]byte{0x6b}, 32)
 
 // keySourceFixture runs a relay that reads its key from src, with a short
 // hold and limit 14 out of the way.
-func keySourceFixture(t *testing.T, src *fakeKeySource, logs *syncBuf) *fixture {
+func keySourceFixture(t *testing.T, src *fakeKeySource, logs *syncBuf, extra ...Option) *fixture {
 	f := newFixtureFull(t, func(c *config.Config) {
 		c.PairCodeKeySecretARN = testSecretARN
 		c.OpenTokenMaxLifetime = config.PairCodeOpenTokenMin
 	}, logs, func(*fixture) []Option {
-		return []Option{WithPairCodeHold(pcHold), WithPairCodeKeySource(src.read), func(s *Server) {
+		return append([]Option{WithPairCodeHold(pcHold), WithPairCodeKeySource(context.Background(), src.read), func(s *Server) {
 			s.pc.syncRefunds = true
 			s.pc.limiters(func(string, float64, int) ByteLimiter { return ratelimit.New(1000, 100_000, 1000) })
-		}}
+		}}, extra...)
 	})
 	f.clk.set(pcHour.Add(30 * time.Minute))
 	return f
@@ -224,7 +225,7 @@ func TestPairCodeKeySourceOnlyWithARN(t *testing.T) {
 	src := &fakeKeySource{key: testPairKey2}
 	var logs syncBuf
 	f := newFixtureFull(t, withPairKey, &logs, func(*fixture) []Option {
-		return []Option{WithPairCodeKeySource(src.read)}
+		return []Option{WithPairCodeKeySource(context.Background(), src.read)}
 	})
 	a := newPrincipal(1)
 	f.register(a)
@@ -233,5 +234,126 @@ func TestPairCodeKeySourceOnlyWithARN(t *testing.T) {
 	}
 	if f.metric("relay_pair_codes_on") != "" {
 		t.Fatal("source metrics without a source in use")
+	}
+}
+
+// Each pair-code request reads the key once and uses that one throughout:
+// a key that changes in the middle can't mix two keys in one answer.
+func TestPairCodeKeyOneReadPerRequest(t *testing.T) {
+	f := pairCodeFixture(t, nil)
+	a := newPrincipal(1)
+	f.register(a)
+	salt := f.salts()[0].SaltID
+	for _, c := range []struct {
+		name string
+		do   func()
+	}{
+		{"salts", func() { f.salts() }},
+		{"put", func() {
+			f.do(req{method: "PUT", path: "/v1/pair-code/" + pcID1, body: putBody(salt, tagOf(1), "bundle"), signer: &a})
+		}},
+		{"redeem, a miss", func() { f.redeem(redeemBody(tagEntry(salt, tagOf(9)))) }},
+		{"redeem, a match", func() { f.redeem(redeemBody(tagEntry(salt, tagOf(1)))) }},
+		{"redeem, refused", func() { f.redeem([]byte("{not json")) }},
+		{"delete", func() { f.do(req{method: "DELETE", path: "/v1/pair-code/" + pcID1, signer: &a}) }},
+	} {
+		n := f.s.pc.reads.Load()
+		c.do()
+		if got := f.s.pc.reads.Load() - n; got != 1 {
+			t.Errorf("%s: the key read %d times", c.name, got)
+		}
+	}
+}
+
+// The key is read again on its own, every 5 minutes in production; codes
+// come on by themselves once the secret reads.
+func TestPairCodeKeyReread(t *testing.T) {
+	if config.PairCodeKeyReread != 5*time.Minute || config.PairCodeKeyReadTimeout != 5*time.Second {
+		t.Fatalf("reread %v, timeout %v", config.PairCodeKeyReread, config.PairCodeKeyReadTimeout)
+	}
+	src := &fakeKeySource{kind: secretkey.Missing}
+	plain := keySourceFixture(t, src, &syncBuf{})
+	if plain.s.pcSrc.every != config.PairCodeKeyReread {
+		t.Fatalf("reread every %v", plain.s.pcSrc.every)
+	}
+
+	src = &fakeKeySource{kind: secretkey.Missing}
+	f := keySourceFixture(t, src, &syncBuf{}, WithPairCodeKeyReread(20*time.Millisecond))
+	a := newPrincipal(1)
+	f.register(a)
+	src.set(testPairKey, "")
+	deadline := time.Now().Add(5 * time.Second)
+	for !f.offersCodes(a) {
+		if time.Now().After(deadline) {
+			t.Fatalf("codes still off after %d reads", src.count())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if src.count() < 2 {
+		t.Fatalf("reads: %d", src.count())
+	}
+}
+
+// A read in progress when the relay stops ends with it: Close doesn't
+// wait for the read, and the cut-short read says nothing.
+func TestPairCodeKeyReadAtShutdown(t *testing.T) {
+	blocked := make(chan struct{}, 1)
+	var calls atomic.Int64
+	read := func(ctx context.Context) (config.Secret, string) {
+		if calls.Add(1) == 1 {
+			return config.Secret{}, secretkey.Missing
+		}
+		select {
+		case blocked <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return config.Secret{}, secretkey.TimedOut
+	}
+	var logs syncBuf
+	f := newFixtureFull(t, func(c *config.Config) {
+		c.PairCodeKeySecretARN = testSecretARN
+		c.OpenTokenMaxLifetime = config.PairCodeOpenTokenMin
+	}, &logs, func(*fixture) []Option {
+		return []Option{WithPairCodeKeySource(context.Background(), read), WithPairCodeKeyReread(10 * time.Millisecond)}
+	})
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no second read")
+	}
+	before := strings.Count(logs.String(), "key unreadable")
+	done := make(chan struct{})
+	go func() { f.s.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close waits for the read")
+	}
+	if after := strings.Count(logs.String(), "key unreadable"); after != before || strings.Contains(logs.String(), secretkey.TimedOut) {
+		t.Fatalf("the cut-short read logged:\n%s", logs.String())
+	}
+}
+
+// The first read runs under the start's context: a stop at start cuts it
+// short, and it says nothing.
+func TestPairCodeKeyFirstReadUnderStart(t *testing.T) {
+	start, cancel := context.WithCancel(context.Background())
+	cancel()
+	var got context.Context
+	read := func(ctx context.Context) (config.Secret, string) {
+		got = ctx
+		return config.Secret{}, secretkey.Other
+	}
+	var logs syncBuf
+	newFixtureFull(t, func(c *config.Config) {
+		c.PairCodeKeySecretARN = testSecretARN
+		c.OpenTokenMaxLifetime = config.PairCodeOpenTokenMin
+	}, &logs, func(*fixture) []Option { return []Option{WithPairCodeKeySource(start, read)} })
+	if got == nil || got.Err() == nil {
+		t.Fatal("the first read didn't run under the start's context")
+	}
+	if strings.Contains(logs.String(), "key unreadable") {
+		t.Fatalf("a read cut short at start logged:\n%s", logs.String())
 	}
 }

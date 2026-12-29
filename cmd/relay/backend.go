@@ -116,20 +116,12 @@ func openCoord(ctx context.Context, cfg config.Config, reg *metrics.Registry) (*
 	return coord.Open(ctx, cc, reg)
 }
 
-// pairCodeKeySource reads the pair-code key from the secret
-// RELAY_PAIR_CODE_KEY_SECRET_ARN with the task's own AWS credentials. An
-// AWS configuration that can't be loaded is a failed read like any
-// other: pair codes stay off, and the relay starts.
-func pairCodeKeySource(ctx context.Context, cfg config.Config) api.PairCodeKeySource {
+// loadSecrets builds the Secrets Manager client for one read of the
+// pair-code key, with the task's own AWS credentials (tests replace it).
+var loadSecrets secretkey.Loader = func(ctx context.Context) (secretkey.Getter, error) {
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
 	if err != nil {
-		return func(context.Context) (config.Secret, string) {
-			return config.Secret{}, "the AWS configuration can't be loaded"
-		}
+		return nil, err
 	}
-	sm := secretsmanager.NewFromConfig(awsCfg)
-	arn := cfg.PairCodeKeySecretARN
-	return func(ctx context.Context) (config.Secret, string) {
-		return secretkey.Read(ctx, sm, arn, config.PairCodeKeyReadTimeout)
-	}
+	return secretsmanager.NewFromConfig(awsCfg), nil
 }

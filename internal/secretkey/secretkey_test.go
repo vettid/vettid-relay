@@ -86,3 +86,45 @@ func TestKindsCarryNothing(t *testing.T) {
 		}
 	}
 }
+
+// A read that failed doesn't keep failing: a configuration that couldn't
+// be loaded, or a client whose credentials request hung, is built again
+// for the next read. A client that read is kept.
+func TestSourceHeals(t *testing.T) {
+	good := &fakeGetter{out: text(base64.StdEncoding.EncodeToString(key))}
+	var loads []string
+	steps := []func(context.Context) (Getter, error){
+		func(context.Context) (Getter, error) { return nil, errors.New("no region") },
+		func(ctx context.Context) (Getter, error) { <-ctx.Done(); return nil, ctx.Err() }, // the configuration hangs
+		func(context.Context) (Getter, error) { return &fakeGetter{block: true}, nil },    // its credentials hang
+		func(context.Context) (Getter, error) { return good, nil },
+	}
+	load := func(ctx context.Context) (Getter, error) {
+		i := len(loads)
+		loads = append(loads, "load")
+		return steps[min(i, len(steps)-1)](ctx)
+	}
+	read := Source(arn, load, 50*time.Millisecond)
+	for i, want := range []string{NoConfig, TimedOut, TimedOut, "", "", ""} {
+		start := time.Now()
+		k, kind := read(context.Background())
+		if kind != want || (want == "") != bytes.Equal(k.Bytes(), key) {
+			t.Fatalf("read %d: kind %q, want %q", i+1, kind, want)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("read %d took %v", i+1, d)
+		}
+	}
+	if len(loads) != 4 {
+		t.Fatalf("%d loads, want 4 (the client that read is kept)", len(loads))
+	}
+
+	// After a failed read with a kept client, the next read builds a new one.
+	good.err, good.out = errors.New("connection reset"), nil
+	if _, kind := read(context.Background()); kind != Other {
+		t.Fatalf("kind %q", kind)
+	}
+	if _, kind := read(context.Background()); kind != Other || len(loads) != 5 {
+		t.Fatalf("kind %q, %d loads", kind, len(loads))
+	}
+}

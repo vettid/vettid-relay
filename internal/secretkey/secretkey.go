@@ -10,6 +10,7 @@ package secretkey
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -27,11 +28,50 @@ const (
 	TimedOut = "timed out"
 	BadKey   = "not a base64 key of 32 bytes"
 	Other    = "the secret can't be read"
+	NoConfig = "the AWS configuration can't be loaded"
 )
 
 // Getter is the one Secrets Manager call the relay makes.
 type Getter interface {
 	GetSecretValue(ctx context.Context, in *secretsmanager.GetSecretValueInput, opts ...func(*secretsmanager.Options)) (*secretsmanager.GetSecretValueOutput, error)
+}
+
+// Loader builds a client: the AWS configuration and its credentials, and
+// a Secrets Manager client on them.
+type Loader func(ctx context.Context) (Getter, error)
+
+// Source returns the relay's read of the secret arn: each read within
+// timeout, the client's building included. A client is built for each
+// read until one succeeds, and again after any read that fails, so that a
+// configuration or a credentials request that failed or hung once fails
+// no later read.
+func Source(arn string, load Loader, timeout time.Duration) func(ctx context.Context) (config.Secret, string) {
+	var mu sync.Mutex
+	var kept Getter // the client of the last read, if it succeeded
+	return func(ctx context.Context) (config.Secret, string) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		mu.Lock()
+		g := kept
+		kept = nil
+		mu.Unlock()
+		if g == nil {
+			var err error
+			if g, err = load(ctx); err != nil || g == nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return config.Secret{}, TimedOut
+				}
+				return config.Secret{}, NoConfig
+			}
+		}
+		k, kind := Read(ctx, g, arn, timeout)
+		if kind == "" {
+			mu.Lock()
+			kept = g
+			mu.Unlock()
+		}
+		return k, kind
+	}
 }
 
 // Read reads k_pc from the secret arn, within timeout: its current
