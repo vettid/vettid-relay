@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-relay/internal/config"
@@ -59,11 +61,12 @@ const (
 	limCode32 = "code_redeem_32"
 )
 
-// pairCodes is the relay's code-claim state; nil when it offers none.
+// pairCodes is the relay's code-claim state; nil when it can offer none.
+// Codes are on while it holds a key (current); a key read from Secrets
+// Manager may come, or change, while the relay runs.
 type pairCodes struct {
-	key   []byte
-	keyID string
-	r     string // the relay's canonical base URL
+	cur atomic.Pointer[pcKey]
+	r   string // the relay's canonical base URL
 
 	mu     sync.Mutex
 	nonces map[int64][]byte // an epoch's nonce, once stored (it never changes)
@@ -74,11 +77,36 @@ type pairCodes struct {
 	dummyTags                 [][]byte
 }
 
+// pcKey is k_pc and its key id. A request reads it once (current) and
+// uses that one throughout.
+type pcKey struct {
+	key   []byte
+	keyID string
+}
+
+// current is the key in use, or nil while codes are off.
+func (p *pairCodes) current() *pcKey {
+	return p.cur.Load()
+}
+
+// setKey puts k in use. It returns the key id of the key it replaced,
+// and whether k is another key than that one.
+func (p *pairCodes) setKey(k []byte) (old string, changed bool) {
+	n := &pcKey{key: slices.Clone(k), keyID: paircode.KeyID(k)}
+	prev := p.cur.Swap(n)
+	if prev == nil {
+		return "", true
+	}
+	return prev.keyID, !bytes.Equal(prev.key, n.key)
+}
+
 // newPairCodes returns the code-claim state of cfg, or nil (and a log line
-// naming what is missing, never a key) when the relay offers none.
+// naming what is missing, never a key) when the relay can offer none.
+// With RELAY_PAIR_CODE_KEY_SECRET_ARN it starts without a key: the
+// secret is read after (WithPairCodeKeySource).
 func newPairCodes(cfg config.Config, log *slog.Logger) *pairCodes {
 	k := cfg.PairCodeKey.Bytes()
-	if len(k) != paircode.KeySize {
+	if len(k) != paircode.KeySize && cfg.PairCodeKeySecretARN == "" {
 		// A key that was given but can't be used is worth a warning; no
 		// key at all is the default.
 		if cfg.PairCodeKeyProblem != "" && !strings.HasPrefix(cfg.PairCodeKeyProblem, "no ") {
@@ -98,15 +126,31 @@ func newPairCodes(cfg config.Config, log *slog.Logger) *pairCodes {
 		log.Warn("pair codes are off", "reason", "RELAY_BASE_URL has no canonical https form")
 		return nil
 	}
-	p := &pairCodes{key: k, keyID: paircode.KeyID(k), r: r, nonces: map[int64][]byte{}, hold: codeHold}
+	p := &pairCodes{r: r, nonces: map[int64][]byte{}, hold: codeHold}
 	p.limiters(func(_ string, perSec float64, burst int) ByteLimiter { return ratelimit.New(perSec, burst, 200_000) })
 	for i := range 2 {
 		t := make([]byte, paircode.TagSize)
 		t[0] = byte(i + 1)
 		p.dummyTags = append(p.dummyTags, t)
 	}
-	log.Info("pair codes are on", "key_id", p.keyID)
+	if len(k) == paircode.KeySize {
+		p.setKey(k)
+		log.Info("pair codes are on", "key_id", p.current().keyID)
+	}
 	return p
+}
+
+// withKey runs h with the key in use, or answers 404 not_found while
+// there is none: as the routes do on a relay without a key.
+func (s *Server) withKey(h func(http.ResponseWriter, *http.Request, *pcKey)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		k := s.pc.current()
+		if k == nil {
+			s.writeError(w, fail(CodeNotFound))
+			return
+		}
+		h(w, r, k)
+	}
 }
 
 // limiters makes limit 14's four budgets with mk (per process, or
@@ -177,7 +221,7 @@ func (s *Server) salts(r *http.Request, epochs []int64) ([]pairCodeSalt, error) 
 
 // GET /v1/pair-code/salts — unauthenticated; the same answer for every
 // caller, which may be cached for 60 s.
-func (s *Server) handlePairCodeSalts(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePairCodeSalts(w http.ResponseWriter, r *http.Request, _ *pcKey) {
 	list, err := s.salts(r, paircode.Listed(s.now()))
 	if err != nil {
 		s.log.Error("pair code salts failed", "err", err)
@@ -199,7 +243,7 @@ type pairCodePut struct {
 
 // PUT /v1/pair-code/{claim_id} — signed by a registered mailbox key. The
 // checks run in §6.9.1's order.
-func (s *Server) handlePairCodePut(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePairCodePut(w http.ResponseWriter, r *http.Request, k *pcKey) {
 	// The blob is base64 in JSON: 4/3 of it, and the other fields.
 	body, e := s.readBody(w, r, (s.cfg.MaxClaimBytes+2)/3*4+512)
 	if e != nil {
@@ -249,8 +293,8 @@ func (s *Server) handlePairCodePut(w http.ResponseWriter, r *http.Request) {
 	}
 	// 4. The collision check, in the store with the put.
 	exp, err := s.st.PutCode(r.Context(), store.CodePut{
-		Mailbox: mb.ID, ClaimID: claimID, KeyID: s.pc.keyID, SaltID: p.SaltID,
-		CodeMAC: paircode.MAC(s.pc.key, p.Tag), Salt: p.Salt, Blob: p.Blob,
+		Mailbox: mb.ID, ClaimID: claimID, KeyID: k.keyID, SaltID: p.SaltID,
+		CodeMAC: paircode.MAC(k.key, p.Tag), Salt: p.Salt, Blob: p.Blob,
 	}, s.cfg.MailboxMaxBlobBytes)
 	if err != nil {
 		s.refundBytes(limKeyBytes, s.keyByteLimit, owner, n, 0)
@@ -280,7 +324,7 @@ func (s *Server) handlePairCodePut(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /v1/pair-code/{claim_id} — signed by the creating key; 204,
 // idempotent.
-func (s *Server) handlePairCodeDelete(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePairCodeDelete(w http.ResponseWriter, r *http.Request, _ *pcKey) {
 	body, e := s.readBody(w, r, smallBodyLimit)
 	if e != nil {
 		s.writeError(w, e)
@@ -374,12 +418,12 @@ func (s *Server) takeCodeRedeem(a netip.Addr) bool {
 // POST /v1/pair-code/redeem — unauthenticated, single fetch. Every
 // failure, limit 14 included, gets the same 404 code_unknown after the
 // same work, and every answer leaves at the fixed hold.
-func (s *Server) handlePairCodeRedeem(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePairCodeRedeem(w http.ResponseWriter, r *http.Request, k *pcKey) {
 	received := time.Now()
 	// The body is small: it must arrive in time, like every small body
 	// (readBody), and a slow one gets the same answer as the rest.
 	_ = http.NewResponseController(w).SetReadDeadline(received.Add(s.smallBodyTimeout))
-	answer := s.redeem(r)
+	answer := s.redeem(r, k)
 	// Nothing is written before the hold: the answer is buffered until
 	// then.
 	s.holdUntil(received)
@@ -388,24 +432,24 @@ func (s *Server) handlePairCodeRedeem(w http.ResponseWriter, r *http.Request) {
 
 // redeem does a redeem's work and returns its answer, to be written at
 // the hold.
-func (s *Server) redeem(r *http.Request) func(http.ResponseWriter) {
+func (s *Server) redeem(r *http.Request, k *pcKey) func(http.ResponseWriter) {
 	allowed := s.takeCodeRedeem(clientIP(r, s.cfg.TrustProxy))
 	listed := paircode.Listed(s.now())
-	lookups, ok := s.redeemLookups(r, listed)
+	lookups, ok := s.redeemLookups(r, listed, k)
 	dry := !allowed || !ok
 	if dry {
 		// The same work on fixed dummy tags, under a salt_id no salt
 		// has: nothing can match, and nothing is changed.
 		lookups = lookups[:0]
 		for i := range listed {
-			lookups = append(lookups, store.CodeLookup{SaltID: "00000000", CodeMAC: paircode.MAC(s.pc.key, s.pc.dummyTags[i])})
+			lookups = append(lookups, store.CodeLookup{SaltID: "00000000", CodeMAC: paircode.MAC(k.key, s.pc.dummyTags[i])})
 		}
 	}
 	// The same work whatever became of the request (a body that didn't
 	// arrive in time ends its context): bounded, but not by the client.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), redeemWork)
 	defer cancel()
-	c, err := s.st.RedeemCode(ctx, s.pc.keyID, lookups, dry)
+	c, err := s.st.RedeemCode(ctx, k.keyID, lookups, dry)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return func(w http.ResponseWriter) { s.writeError(w, fail(CodeCodeUnknown)) }
@@ -425,7 +469,7 @@ func (s *Server) redeem(r *http.Request) func(http.ResponseWriter) {
 // redeemLookups reads a redeem's body: at most as many tags as salts are
 // listed, one per listed salt_id, each 32 bytes. ok is false for anything
 // else (it gets the same answer as a miss).
-func (s *Server) redeemLookups(r *http.Request, listed []int64) ([]store.CodeLookup, bool) {
+func (s *Server) redeemLookups(r *http.Request, listed []int64, k *pcKey) ([]store.CodeLookup, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, codeRedeemMax+1))
 	if err != nil || len(body) > codeRedeemMax {
 		return nil, false
@@ -444,7 +488,7 @@ func (s *Server) redeemLookups(r *http.Request, listed []int64) ([]store.CodeLoo
 			slices.ContainsFunc(out, func(l store.CodeLookup) bool { return l.SaltID == t.SaltID }) {
 			return nil, false
 		}
-		out = append(out, store.CodeLookup{SaltID: t.SaltID, CodeMAC: paircode.MAC(s.pc.key, t.Tag)})
+		out = append(out, store.CodeLookup{SaltID: t.SaltID, CodeMAC: paircode.MAC(k.key, t.Tag)})
 	}
 	return out, true
 }

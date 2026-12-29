@@ -28,6 +28,7 @@ import (
 	"github.com/vettid/vettid-relay/internal/coord"
 	"github.com/vettid/vettid-relay/internal/logbudget"
 	"github.com/vettid/vettid-relay/internal/metrics"
+	"github.com/vettid/vettid-relay/internal/secretkey"
 	"github.com/vettid/vettid-relay/internal/sweep"
 )
 
@@ -197,6 +198,10 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, ready chan<- 
 		}
 	}
 
+	if cfg.PairCodeKeySecretARN != "" {
+		// The first read is cut short by a stop at start, like the rest.
+		opts = append(opts, api.WithPairCodeKeySource(ctx, secretkey.Source(cfg.PairCodeKeySecretARN, loadSecrets, config.PairCodeKeyReadTimeout)))
+	}
 	srv := api.New(cfg, st, log, reg, opts...)
 	defer srv.Close()
 	if bus != nil {
