@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -237,31 +240,88 @@ func TestPairCodeKeySourceOnlyWithARN(t *testing.T) {
 	}
 }
 
-// Each pair-code request reads the key once and uses that one throughout:
-// a key that changes in the middle can't mix two keys in one answer.
-func TestPairCodeKeyOneReadPerRequest(t *testing.T) {
+// firstRead calls f before the first read of its body: by then the
+// handler runs, and has taken the key it uses.
+type firstRead struct {
+	io.ReadCloser
+	once sync.Once
+	f    func()
+}
+
+func (b *firstRead) Read(p []byte) (int, error) {
+	b.once.Do(b.f)
+	return b.ReadCloser.Read(p)
+}
+
+// held sends hr with body, and calls during once the handler has started
+// reading the body, before the rest of it arrives.
+func (f *fixture) held(hr *http.Request, body []byte, during func()) (int, []byte) {
+	f.t.Helper()
+	reading := make(chan struct{})
+	h := f.s.Handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = &firstRead{ReadCloser: r.Body, f: func() { close(reading) }}
+		h.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	u, _ := url.Parse(ts.URL)
+	hr.URL.Host = u.Host
+	pr, pw := io.Pipe()
+	hr.Body, hr.ContentLength = pr, int64(len(body))
+	type answer struct {
+		code int
+		body []byte
+		err  error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(hr)
+		if err != nil {
+			got <- answer{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		got <- answer{code: resp.StatusCode, body: b}
+	}()
+	pw.Write(body[:1])
+	select {
+	case <-reading:
+	case <-time.After(5 * time.Second):
+		f.t.Fatal("the body was never read")
+	}
+	during()
+	pw.Write(body[1:])
+	pw.Close()
+	a := <-got
+	if a.err != nil {
+		f.t.Fatal(a.err)
+	}
+	return a.code, a.body
+}
+
+// A request keeps the key it started with: the key id and the MACs of one
+// request come from one key, even when the key changes while it runs.
+func TestPairCodeKeyHeldRequestKeepsItsKey(t *testing.T) {
 	f := pairCodeFixture(t, nil)
 	a := newPrincipal(1)
 	f.register(a)
 	salt := f.salts()[0].SaltID
-	for _, c := range []struct {
-		name string
-		do   func()
-	}{
-		{"salts", func() { f.salts() }},
-		{"put", func() {
-			f.do(req{method: "PUT", path: "/v1/pair-code/" + pcID1, body: putBody(salt, tagOf(1), "bundle"), signer: &a})
-		}},
-		{"redeem, a miss", func() { f.redeem(redeemBody(tagEntry(salt, tagOf(9)))) }},
-		{"redeem, a match", func() { f.redeem(redeemBody(tagEntry(salt, tagOf(1)))) }},
-		{"redeem, refused", func() { f.redeem([]byte("{not json")) }},
-		{"delete", func() { f.do(req{method: "DELETE", path: "/v1/pair-code/" + pcID1, signer: &a}) }},
-	} {
-		n := f.s.pc.reads.Load()
-		c.do()
-		if got := f.s.pc.reads.Load() - n; got != 1 {
-			t.Errorf("%s: the key read %d times", c.name, got)
-		}
+	oldKey := f.s.pc.current().key
+	swap := func(k []byte) func() { return func() { f.s.pc.setKey(k) } }
+
+	// A put held while the key changes files its claim under the old key.
+	put := putBody(salt, tagOf(1), "bundle")
+	if code, b := f.held(f.build(req{method: "PUT", path: "/v1/pair-code/" + pcID1, body: put, signer: &a}), put, swap(testPairKey2)); code/100 != 2 {
+		t.Fatalf("held put: %d %s", code, b)
+	}
+	f.s.pc.setKey(oldKey)
+
+	// A redeem held while the key changes still finds that claim: it uses
+	// the old key it started with.
+	rd := redeemBody(tagEntry(salt, tagOf(1)))
+	if code, b := f.held(f.build(req{method: "POST", path: "/v1/pair-code/redeem", body: rd}), rd, swap(testPairKey2)); code != http.StatusOK {
+		t.Fatalf("held redeem: %d %s", code, b)
 	}
 }
 

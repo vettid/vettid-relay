@@ -136,7 +136,7 @@ start, not wrapped.
 | `RELAY_MAX_CLAIM_BYTES` | `16384` | `max_claim_bytes` (§6.9). This is the maximum claim body, and a code claim's blob (§6.9.1). |
 | `RELAY_PAIR_CODE_KEY_FILE` | | A file holding the pair-code key `k_pc` (§6.9.1): 32 random bytes, base64. With it the relay offers code claims (`"pair_codes": true` in `limits`); without it, with a key that isn't exactly 32 bytes, or with `RELAY_OPEN_TOKEN_MAX_LIFETIME` under `660s` (a vault mints a code pairing's open token for 660 s, VAULT-MESSAGING §6.7.2 and vettid-vault `vault/paircode.go`: the code's 600 s and the token's backdate), it offers none, its pair-code routes answer `404 not_found`, and one line at start says why (naming the variable, never the value). Keep the key in a secret store and give it to the relay as a file (a mounted or injected secret); every relay process of a shared store needs the same one. The key is never logged, and a config printed in full shows `[secret]`. `RELAY_BASE_URL` must then have a canonical `https` form (§6.9.1 `r`). See "Pair-code key" below. |
 | `RELAY_PAIR_CODE_KEY` | | The key itself, base64, for local runs only. `RELAY_PAIR_CODE_KEY_FILE` wins if both are set. |
-| `RELAY_PAIR_CODE_KEY_SECRET_ARN` | | A Secrets Manager secret whose text is the key, base64. The relay reads it itself, with its own AWS credentials (an ECS task role), at start and every 5 minutes; used only when neither variable above is set. Each read, the AWS configuration and credentials included, ends within 5 s, and a read that failed builds them again for the next, so a failure at start heals by itself. The first read runs before the relay is ready, so start waits for it (5 s at most; a stop signal cuts it short). The relay starts whatever the read gives. Until a read succeeds, pair codes are off as without a key, with one warning per read: `pair codes are off: key unreadable` with `var` and `kind` (`the secret is missing`, `access denied`, `timed out`, `not a base64 key of 32 bytes`, `the secret can't be read`, `the AWS configuration can't be loaded`). Once a key is in use, a failed read keeps it (`pair-code key not read again: the key in use stays`). A changed secret is a rotation (see "Pair-code key"). Two gauges exist only with this variable in use (not with a key from the file or the environment, nor when pair codes are off for the open-token limit or the base URL): `relay_pair_code_key_unreadable` is 1 while the last read failed, and `relay_pair_codes_on` is 1 while the relay holds a key. "On" says a key of the right form is held, not that it is the right one: compare the `key_id` in the log across processes. The relay needs `secretsmanager:GetSecretValue` on that secret only (and `kms:Decrypt` if it is encrypted with a customer key). |
+| `RELAY_PAIR_CODE_KEY_SECRET_ARN` | | A Secrets Manager secret whose text is the key, base64. The relay reads it itself, with its own AWS credentials (an ECS task role), at start and every 5 minutes; used only when neither variable above is set. Each read has a 5 s deadline, which ends every request that honors it: the credentials request (whose HTTP client also has a 5 s total timeout of its own) and the Secrets Manager call. A read that failed builds the AWS configuration and client again for the next, so a failure at start heals by itself. The first read runs before the relay is ready, so start waits for it (up to its deadline; a stop signal cuts it short). The relay starts whatever the read gives. Until a read succeeds, pair codes are off as without a key, with one warning per read: `pair codes are off: key unreadable` with `var` and `kind` (`the secret is missing`, `access denied`, `timed out`, `not a base64 key of 32 bytes`, `the secret can't be read`, `the AWS configuration can't be loaded`). Once a key is in use, a failed read keeps it (`pair-code key not read again: the key in use stays`). A changed secret is a rotation (see "Pair-code key"). Two gauges exist only with this variable in use (not with a key from the file or the environment, nor when pair codes are off for the open-token limit or the base URL): `relay_pair_code_key_unreadable` is 1 while the last read failed, and `relay_pair_codes_on` is 1 while the relay holds a key. "On" says a key of the right form is held, not that it is the right one: compare the `key_id` in the log across processes. The relay needs `secretsmanager:GetSecretValue` on that secret only (and `kms:Decrypt` if it is encrypted with a customer key). |
 | `RELAY_CLAIM_TTL` | `900s` | `claim_ttl_seconds` (§6.9). It's the longest TTL a creator may request with `PUT /v1/claim/ttl/<seconds>`. Up to 7 days is recommended. A bare `PUT /v1/claim` gets min(900 s, this). |
 | `RELAY_RATE_IP_RPS` / `RELAY_RATE_IP_BURST` | `100` / `300` | Flood guard on `/v1/*` per client network (the IPv4 address or the IPv6 /64), applied before any parsing. One address may carry a whole vault host: see [Rate limiting](#rate-limiting) for when to raise it. |
 | `RELAY_RATE_KEY_RPS` / `RELAY_RATE_KEY_BURST` | `20` / `100` | Per-key bucket, applied once a request is authenticated: owner routes, registration and mailbox deletion. Keyed by the signing key. |
@@ -596,19 +596,23 @@ relay sets the key aside, offers no code claims and logs a warning.
 
 - **Rotating** (only when it may be exposed): give every process the new
   key and restart them. With `RELAY_PAIR_CODE_KEY_SECRET_ARN`, change the
-  secret instead: each process that can read it takes the new key at its
-  next read, 5 minutes at most later, and logs `pair-code key changed`
+  secret instead: each process reads it every 5 minutes, takes the new
+  key at the first read that succeeds, and logs `pair-code key changed`
   with the old and new key ids. A process whose reads fail keeps the old
   key, for as long as they fail, and the old key may be the exposed one:
-  after a change, check every process's log for that line with the new
-  key id, and restart any that lacks it. Until all have the new key, a
+  after a change, check every process's log for the new key id, in
+  `pair-code key changed` or in `pair codes are on` (a process that
+  restarted logs only the second), and restart any that lacks it. Until all have the new key, a
   code made on a process with one key fails on a process with the other.
   Putting an old key back can make a claim under it that is still live
   redeemable again. Don't turn on automatic rotation for this secret:
   every change ends every live code. Each code claim is filed under the key id of the
   key that made it (the first 8 bytes of `HMAC-SHA-256(k_pc,
   "vettid/pair-code/1/key-id")`, logged at start), and a redeem looks only
-  under the current one, so every live code claim is unredeemable at once.
+  under the current one. So once a process has the new key, every live
+  code claim of the old one is unredeemable on it; a process that still
+  has the old key, or a request already under way when the key changed,
+  can still redeem under the old one.
   They are deleted by their mailbox's next code claim, or at expiry (600 s)
   by DynamoDB's TTL or the SQLite sweep. Their members see their codes
   fail and get new ones. (Chosen; the spec's "deletes all live code claims"
@@ -620,9 +624,9 @@ relay sets the key aside, offers no code claims and logs a warning.
 - **Processes that differ for a while** (one holds a key, another doesn't
   yet, or they hold different keys): `pair_codes` in `limits` can differ
   from one request to the next, and a code's delete can meet a process
-  without a key and get `404 not_found`. A vault repeats a delete that
-  failed until a minute after the code's end, and refuses the code's
-  token itself at once, so nothing more is needed.
+  without a key and get `404 not_found`. A vault refuses the code's token
+  itself at once, and repeats a delete that failed (once it is in its
+  outbox) until a minute after the code's end, so nothing more is needed.
 
 The hourly lookup salt's nonce is random, stored in the store the first
 time its hour is listed (2 minutes before it starts), and never derived

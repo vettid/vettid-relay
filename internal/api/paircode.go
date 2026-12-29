@@ -65,9 +65,8 @@ const (
 // Codes are on while it holds a key (current); a key read from Secrets
 // Manager may come, or change, while the relay runs.
 type pairCodes struct {
-	cur   atomic.Pointer[pcKey]
-	reads atomic.Int64 // calls of current (tests: one per request)
-	r     string       // the relay's canonical base URL
+	cur atomic.Pointer[pcKey]
+	r   string // the relay's canonical base URL
 
 	mu     sync.Mutex
 	nonces map[int64][]byte // an epoch's nonce, once stored (it never changes)
@@ -87,7 +86,6 @@ type pcKey struct {
 
 // current is the key in use, or nil while codes are off.
 func (p *pairCodes) current() *pcKey {
-	p.reads.Add(1)
 	return p.cur.Load()
 }
 

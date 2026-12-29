@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/endpointcreds"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
@@ -118,10 +120,21 @@ func openCoord(ctx context.Context, cfg config.Config, reg *metrics.Registry) (*
 
 // loadSecrets builds the Secrets Manager client for one read of the
 // pair-code key, with the task's own AWS credentials (tests replace it).
-var loadSecrets secretkey.Loader = func(ctx context.Context) (secretkey.Getter, error) {
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
-	if err != nil {
-		return nil, err
+var loadSecrets = secretsLoader(config.PairCodeKeyReadTimeout)
+
+// secretsLoader is loadSecrets with timeout as the total timeout of the
+// credentials endpoint's own HTTP client (the ECS task role's). The read's
+// deadline ends the read, but a credentials request it started would stay
+// open as long as the endpoint hangs.
+func secretsLoader(timeout time.Duration) secretkey.Loader {
+	return func(ctx context.Context) (secretkey.Getter, error) {
+		creds := awshttp.NewBuildableClient().WithTimeout(timeout)
+		awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithEndpointCredentialOptions(func(o *endpointcreds.Options) {
+			o.HTTPClient = creds
+		}))
+		if err != nil {
+			return nil, err
+		}
+		return secretsmanager.NewFromConfig(awsCfg), nil
 	}
-	return secretsmanager.NewFromConfig(awsCfg), nil
 }
